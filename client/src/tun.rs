@@ -1,24 +1,32 @@
-//! TUN mode, step 1: TCP flows arriving on a TUN device become Vegvisir tunnels.
-//! This module changes no routes and no DNS; the device disappears when we exit.
+//! TUN mode: TCP flows arriving on a TUN device become Vegvisir tunnels, and a
+//! fake DNS server on the TUN address makes domain names reach Tor unresolved.
+//! This module changes no routes; the device disappears when we exit.
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpStream};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::Semaphore,
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 use vegvisir_proto::session::{STATUS_OK, relay};
 
-use crate::{CONNECT, Ctx, IDLE};
+use crate::{
+    CONNECT, Ctx, IDLE,
+    dns::{self, FakeDns},
+};
 
 const MAX_FLOWS: usize = 1024;
 
 /// The netstack reports two addresses per flow. Locally generated traffic has
 /// our own TUN address as its source, so the destination is the other one.
 fn pick_destination(a: SocketAddr, b: SocketAddr, own: Ipv4Addr) -> (SocketAddr, SocketAddr) {
-    if b.ip() == std::net::IpAddr::V4(own) {
+    if b.ip() == IpAddr::V4(own) {
         (b, a)
     } else {
         (a, b)
@@ -31,18 +39,28 @@ async fn flow(
     second: SocketAddr,
     own: Ipv4Addr,
     ctx: Arc<Ctx>,
+    fake: Arc<FakeDns>,
 ) {
     let (src, dst) = pick_destination(first, second, own);
-    info!("flow {src} -> {dst} (raw addrs: {first}, {second})");
-    let host = dst.ip().to_string();
+    let host = match dst.ip() {
+        IpAddr::V4(v4) if FakeDns::in_range(v4) => match fake.lookup(v4) {
+            Some(name) => name,
+            None => {
+                warn!("flow to unknown fake address {dst}; dropping");
+                return;
+            }
+        },
+        ip => ip.to_string(),
+    };
+    info!("flow {src} -> {dst} as {host}:{}", dst.port());
     match timeout(CONNECT, ctx.open(&host, dst.port())).await {
         Ok(Ok((tls, STATUS_OK))) => {
             let r = relay(stream, tls, IDLE).await;
-            debug!("flow to {dst} closed: {r:?}");
+            debug!("flow to {host} closed: {r:?}");
         }
-        Ok(Ok((_, st))) => warn!("server refused {dst} (status {st})"),
-        Ok(Err(e)) => warn!("cannot open tunnel for {dst}: {e:#}"),
-        Err(_) => warn!("timed out opening tunnel for {dst}"),
+        Ok(Ok((_, st))) => warn!("server refused {host}:{} (status {st})", dst.port()),
+        Ok(Err(e)) => warn!("cannot open tunnel for {host}: {e:#}"),
+        Err(_) => warn!("timed out opening tunnel for {host}"),
     }
 }
 
@@ -56,6 +74,14 @@ pub async fn run(ctx: Arc<Ctx>, name: &str, address: Ipv4Addr) -> Result<()> {
     let dev = tun::create_as_async(&cfg)
         .context("cannot create TUN device (needs root or CAP_NET_ADMIN)")?;
     let framed = dev.into_framed();
+
+    let fake = Arc::new(FakeDns::new());
+    let bind_hint =
+        "cannot bind DNS on the TUN address port 53 (needs root or CAP_NET_BIND_SERVICE)";
+    let udp = UdpSocket::bind((address, 53)).await.context(bind_hint)?;
+    let tcp = TcpListener::bind((address, 53)).await.context(bind_hint)?;
+    tokio::spawn(dns::serve_udp(udp, fake.clone()));
+    tokio::spawn(dns::serve_tcp(tcp, fake.clone()));
 
     let (stack, runner, _udp, tcp_listener) = StackBuilder::default()
         .stack_buffer_size(512)
@@ -93,7 +119,7 @@ pub async fn run(ctx: Arc<Ctx>, name: &str, address: Ipv4Addr) -> Result<()> {
         }
     });
 
-    info!("TUN device {name} up at {address}; Ctrl+C to stop");
+    info!("TUN device {name} up at {address}, DNS on {address}:53; Ctrl+C to stop");
     let limit = Arc::new(Semaphore::new(MAX_FLOWS));
     loop {
         tokio::select! {
@@ -104,9 +130,9 @@ pub async fn run(ctx: Arc<Ctx>, name: &str, address: Ipv4Addr) -> Result<()> {
             next = listener.next() => {
                 let Some((stream, first, second)) = next else { bail!("netstack stopped") };
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
-                let ctx = ctx.clone();
+                let (ctx, fake) = (ctx.clone(), fake.clone());
                 tokio::spawn(async move {
-                    flow(stream, first, second, address, ctx).await;
+                    flow(stream, first, second, address, ctx, fake).await;
                     drop(permit);
                 });
             }

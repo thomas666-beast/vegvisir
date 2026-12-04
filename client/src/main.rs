@@ -1,3 +1,4 @@
+mod dns;
 mod tun;
 
 use anyhow::{Context, Result, bail};
