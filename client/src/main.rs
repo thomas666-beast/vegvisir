@@ -1,3 +1,5 @@
+mod tun;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::{
@@ -59,6 +61,13 @@ enum Cmd {
     Connect {
         #[arg(long, default_value = "127.0.0.1:1080")]
         listen: SocketAddr,
+    },
+    /// Experimental: carry TCP flows from a TUN device through the tunnel
+    Tun {
+        #[arg(long, default_value = "vv0")]
+        name: String,
+        #[arg(long, default_value = "198.18.0.1")]
+        address: Ipv4Addr,
     },
 }
 
@@ -357,5 +366,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Test => test(&Ctx::new(load_profile(&path)?)?).await,
         Cmd::Connect { listen } => connect(Arc::new(Ctx::new(load_profile(&path)?)?), listen).await,
+        Cmd::Tun { name, address } => {
+            tun::run(Arc::new(Ctx::new(load_profile(&path)?)?), &name, address).await
+        }
     }
 }
