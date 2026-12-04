@@ -12,3 +12,6 @@ tokio-socks = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vegvisir-proto = { version = "0.1.0", path = "../proto" }
+
+[dev-dependencies]
+rcgen = "0.13"
