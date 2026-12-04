@@ -1,50 +1,189 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use std::{
-    fs::File,
-    io::BufReader,
-    net::{Ipv4Addr, Ipv6Addr},
+    fs,
+    io::Write,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-
-use anyhow::{Context, Result, bail};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     time::{sleep, timeout},
 };
 use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
-    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName, version::TLS13},
 };
 use tracing::{debug, info, warn};
-use vegvisir_proto::session::{STATUS_OK, relay};
+use vegvisir_proto::{
+    encode_v2,
+    keys::to_hex,
+    profile::Profile,
+    session::{STATUS_FAILED, STATUS_OK, STATUS_TIMEOUT, relay},
+};
 
-const STEP_TIMEOUT: Duration = Duration::from_secs(15);
-const STATUS_WAIT: Duration = Duration::from_secs(90);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const STEP: Duration = Duration::from_secs(10);
+const CONNECT: Duration = Duration::from_secs(70);
+const IDLE: Duration = Duration::from_secs(600);
+const STATUS_DENIED: u8 = 2;
+const MAX_CONNS: usize = 256;
 
-struct Shared {
-    connector: TlsConnector,
-    server: String,
-    name: ServerName<'static>,
-    secret: Vec<u8>,
+#[derive(Parser)]
+#[command(name = "vegvisir-client", version, about = "Vegvisir client")]
+struct Cli {
+    /// Profile file (default: ~/.config/vegvisir/profile.vegvisir)
+    #[arg(long, global = true)]
+    profile: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string())
+#[derive(Subcommand)]
+enum Cmd {
+    /// Install a profile file received from the server admin
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show which server the profile points to
+    Info,
+    /// Check that the whole chain works (client -> server -> Tor -> internet)
+    Test,
+    /// Run the local SOCKS5 proxy
+    Connect {
+        #[arg(long, default_value = "127.0.0.1:1080")]
+        listen: SocketAddr,
+    },
 }
 
-async fn reply<W: AsyncWriteExt + Unpin>(w: &mut W, code: u8) -> Result<()> {
-    w.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+fn default_profile_path() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(std::env::var_os("HOME").context("HOME not set; use --profile")?)
+            .join(".config"),
+    };
+    Ok(base.join("vegvisir").join("profile.vegvisir"))
+}
+
+fn profile_path(opt: &Option<PathBuf>) -> Result<PathBuf> {
+    match opt {
+        Some(p) => Ok(p.clone()),
+        None => default_profile_path(),
+    }
+}
+
+fn load_profile(path: &Path) -> Result<Profile> {
+    let text = fs::read_to_string(path).with_context(|| {
+        format!(
+            "cannot read profile {} (run `import` first?)",
+            path.display()
+        )
+    })?;
+    Profile::parse(&text)
+}
+
+fn import(file: &Path, dest: &Path, force: bool) -> Result<()> {
+    let text =
+        fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let p = Profile::parse(&text)?;
+    if dest.exists() && !force {
+        bail!("{} exists; use --force to replace it", dest.display());
+    }
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(dest)?.write_all(p.render().as_bytes())?;
+    println!("profile for {} installed at {}", p.server, dest.display());
     Ok(())
+}
+
+struct Ctx {
+    profile: Profile,
+    connector: TlsConnector,
+    name: ServerName<'static>,
+}
+
+impl Ctx {
+    fn new(profile: Profile) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        let mut n = 0;
+        for c in rustls_pemfile::certs(&mut profile.cert_pem.as_bytes()) {
+            roots.add(c?)?;
+            n += 1;
+        }
+        if n == 0 {
+            bail!("profile contains no certificate");
+        }
+        let cfg = ClientConfig::builder_with_protocol_versions(&[&TLS13])
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from(profile.sni.clone()).context("bad sni in profile")?;
+        Ok(Self {
+            profile,
+            connector: TlsConnector::from(Arc::new(cfg)),
+            name,
+        })
+    }
+
+    /// Opens a tunnel; returns the TLS stream and the server's status byte.
+    async fn open(&self, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, u8)> {
+        let tcp = timeout(STEP, TcpStream::connect(self.profile.server.as_str()))
+            .await
+            .context("timed out connecting to server")?
+            .context("cannot connect to server")?;
+        let _ = tcp.set_nodelay(true);
+        let mut tls = timeout(STEP, self.connector.connect(self.name.clone(), tcp))
+            .await
+            .context("TLS handshake timed out")?
+            .context("TLS handshake failed (wrong certificate in profile?)")?;
+        let req = encode_v2(&self.profile.id, &self.profile.secret, host, port)?;
+        tls.write_all(&req).await?;
+        let mut st = [0u8; 1];
+        tls.read_exact(&mut st)
+            .await
+            .context("server closed the connection")?;
+        Ok((tls, st[0]))
+    }
+}
+
+fn known_status(st: u8) -> bool {
+    matches!(
+        st,
+        STATUS_OK | STATUS_FAILED | STATUS_DENIED | STATUS_TIMEOUT
+    )
+}
+
+fn socks_code(st: u8) -> u8 {
+    match st {
+        STATUS_OK => 0,
+        STATUS_DENIED => 2,
+        STATUS_TIMEOUT => 6,
+        _ => 1,
+    }
+}
+
+async fn socks_reply(s: &mut TcpStream, code: u8) -> std::io::Result<()> {
+    s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
 async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
     let mut h = [0u8; 2];
     s.read_exact(&mut h).await?;
     if h[0] != 5 {
-        bail!("not socks5");
+        bail!("not SOCKS5");
     }
     let mut methods = vec![0u8; h[1] as usize];
     s.read_exact(&mut methods).await?;
@@ -60,8 +199,8 @@ async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
         bail!("bad request version");
     }
     if r[1] != 1 {
-        reply(s, 7).await?;
-        bail!("only CONNECT supported");
+        let _ = socks_reply(s, 7).await;
+        bail!("only CONNECT is supported");
     }
     let host = match r[3] {
         1 => {
@@ -71,9 +210,12 @@ async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
         }
         3 => {
             let n = s.read_u8().await? as usize;
+            if n == 0 {
+                bail!("empty host");
+            }
             let mut b = vec![0u8; n];
             s.read_exact(&mut b).await?;
-            String::from_utf8(b).context("domain not utf8")?
+            String::from_utf8(b).context("host not utf8")?
         }
         4 => {
             let mut b = [0u8; 16];
@@ -81,7 +223,7 @@ async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
             Ipv6Addr::from(b).to_string()
         }
         _ => {
-            reply(s, 8).await?;
+            let _ = socks_reply(s, 8).await;
             bail!("unsupported address type");
         }
     };
@@ -89,103 +231,131 @@ async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-async fn connect_upstream(
-    sh: &Shared,
-    host: &str,
-    port: u16,
-) -> Result<(TlsStream<TcpStream>, u8)> {
-    let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(&sh.server))
-        .await
-        .context("server connect timeout")??;
-    tcp.set_nodelay(true)?;
-    let mut tls = timeout(STEP_TIMEOUT, sh.connector.connect(sh.name.clone(), tcp))
-        .await
-        .context("tls timeout")??;
-    let req = vegvisir_proto::encode(&sh.secret, host, port)?;
-    tls.write_all(&req).await?;
-    tls.flush().await?;
-
-    let mut status = [0u8; 1];
-    timeout(STATUS_WAIT, tls.read_exact(&mut status))
-        .await
-        .context("status timeout")??;
-    Ok((tls, status[0]))
-}
-
-async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> Result<()> {
-    client.set_nodelay(true)?;
-    let (host, port) = timeout(STEP_TIMEOUT, socks_handshake(&mut client))
-        .await
-        .context("socks timeout")??;
-    let (up, status) = match connect_upstream(&sh, &host, port).await {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = reply(&mut client, 5).await;
-            return Err(e);
+async fn handle(mut s: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
+    let _ = s.set_nodelay(true);
+    let (host, port) = match timeout(STEP, socks_handshake(&mut s)).await {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => {
+            debug!("bad SOCKS request: {e}");
+            return Ok(());
+        }
+        Err(_) => {
+            debug!("SOCKS handshake timed out");
+            return Ok(());
         }
     };
-    if status != STATUS_OK {
-        let _ = reply(&mut client, status).await;
-        bail!("server returned status {status}");
+    debug!("request for {host}:{port}");
+    let (tls, st) = match timeout(CONNECT, ctx.open(&host, port)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let _ = socks_reply(&mut s, 1).await;
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = socks_reply(&mut s, 6).await;
+            bail!("timed out opening tunnel");
+        }
+    };
+    if st != STATUS_OK {
+        let _ = socks_reply(&mut s, socks_code(st)).await;
+        if !known_status(st) {
+            bail!(
+                "server did not accept this client (revoked, wrong profile, or clock off by over 60s)"
+            );
+        }
+        debug!("server refused {host}:{port} with status {st}");
+        return Ok(());
     }
-    reply(&mut client, 0).await?;
-    relay(client, up, IDLE_TIMEOUT).await?;
+    socks_reply(&mut s, 0).await?;
+    let r = relay(s, tls, IDLE).await;
+    debug!("closed {host}:{port}: {r:?}");
     Ok(())
 }
 
-fn build_connector() -> Result<TlsConnector> {
-    let mut roots = RootCertStore::empty();
-    match std::env::var("VEGVISIR_CA") {
-        Ok(path) => {
-            for c in rustls_pemfile::certs(&mut BufReader::new(File::open(&path)?)) {
-                roots.add(c?)?;
+async fn connect(ctx: Arc<Ctx>, listen: SocketAddr) -> Result<()> {
+    if !listen.ip().is_loopback() {
+        warn!("listening on a non-loopback address exposes this proxy to your network");
+    }
+    let listener = TcpListener::bind(listen).await?;
+    info!(
+        "SOCKS5 proxy on {listen}, server {}, key id {}",
+        ctx.profile.server,
+        to_hex(&ctx.profile.id)
+    );
+    let limit = Arc::new(Semaphore::new(MAX_CONNS));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down");
+                return Ok(());
+            }
+            acc = listener.accept() => {
+                let (s, _) = match acc {
+                    Ok(x) => x,
+                    Err(e) => {
+                        warn!("accept failed: {e}");
+                        sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle(s, ctx).await {
+                        warn!("{e:#}");
+                    }
+                    drop(permit);
+                });
             }
         }
-        Err(_) => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+async fn test(ctx: &Ctx) -> Result<()> {
+    println!("connecting to {} ...", ctx.profile.server);
+    let (mut tls, st) = timeout(CONNECT, ctx.open("example.com", 80))
+        .await
+        .context("timed out (Tor can be slow; try again)")??;
+    if st != STATUS_OK {
+        if known_status(st) {
+            bail!("server replied with status {st}");
+        }
+        bail!("server did not accept this client (revoked, wrong profile, or clock skew)");
+    }
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut out = Vec::new();
+    let _ = timeout(Duration::from_secs(90), tls.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out);
+    let first = text.lines().next().unwrap_or("(empty response)");
+    println!("tunnel works: {first} ({} bytes received)", out.len());
+    if !first.starts_with("HTTP/") {
+        bail!("unexpected response through the tunnel");
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-
-    let listen = env_or("VEGVISIR_LISTEN", "127.0.0.1:1080");
-    let server = env_or("VEGVISIR_SERVER", "127.0.0.1:8443");
-    let sni = env_or("VEGVISIR_SNI", "localhost");
-    let secret_path = env_or("VEGVISIR_SECRET_FILE", "secret.key");
-
-    let secret = std::fs::read_to_string(&secret_path)
-        .with_context(|| format!("read {secret_path}"))?
-        .trim()
-        .as_bytes()
-        .to_vec();
-
-    let shared = Arc::new(Shared {
-        connector: build_connector()?,
-        server,
-        name: ServerName::try_from(sni).context("invalid SNI")?,
-        secret,
-    });
-
-    let listener = TcpListener::bind(&listen).await?;
-    info!("vegvisir-client SOCKS5 on {listen}");
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => { info!("shutting down"); return Ok(()); }
-            res = listener.accept() => {
-                let (sock, _) = match res {
-                    Ok(v) => v,
-                    Err(e) => { warn!("accept failed: {e}"); sleep(Duration::from_millis(100)).await; continue; }
-                };
-                let sh = shared.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = handle(sock, sh).await { debug!("{e:#}"); }
-                });
-            }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let path = profile_path(&cli.profile)?;
+    match cli.cmd {
+        Cmd::Import { file, force } => import(&file, &path, force),
+        Cmd::Info => {
+            let p = load_profile(&path)?;
+            println!("profile : {}", path.display());
+            println!("server  : {}", p.server);
+            println!("sni     : {}", p.sni);
+            println!("key id  : {}", to_hex(&p.id));
+            Ok(())
         }
+        Cmd::Test => test(&Ctx::new(load_profile(&path)?)?).await,
+        Cmd::Connect { listen } => connect(Arc::new(Ctx::new(load_profile(&path)?)?), listen).await,
     }
 }
