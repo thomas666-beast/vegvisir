@@ -64,7 +64,12 @@ async fn flow(
     }
 }
 
-pub async fn run(ctx: Arc<Ctx>, name: &str, address: Ipv4Addr) -> Result<()> {
+pub async fn run(
+    ctx: Arc<Ctx>,
+    name: &str,
+    address: Ipv4Addr,
+    on_ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut cfg = tun::Configuration::default();
     cfg.tun_name(name)
         .address(address)
@@ -119,12 +124,18 @@ pub async fn run(ctx: Arc<Ctx>, name: &str, address: Ipv4Addr) -> Result<()> {
         }
     });
 
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    on_ready()?;
     info!("TUN device {name} up at {address}, DNS on {address}:53; Ctrl+C to stop");
     let limit = Arc::new(Semaphore::new(MAX_FLOWS));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("shutting down");
+                return Ok(());
+            }
+            _ = term.recv() => {
+                info!("terminated");
                 return Ok(());
             }
             next = listener.next() => {

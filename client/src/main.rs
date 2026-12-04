@@ -1,4 +1,5 @@
 mod dns;
+mod sys;
 mod tun;
 
 use anyhow::{Context, Result, bail};
@@ -70,9 +71,36 @@ enum Cmd {
         #[arg(long, default_value = "198.18.0.1")]
         address: Ipv4Addr,
     },
+    /// Send ALL traffic through the tunnel (needs sudo; sets routes, DNS, kill switch)
+    Up {
+        #[arg(long, default_value = "vv0")]
+        name: String,
+        #[arg(long, default_value = "198.18.0.1")]
+        address: Ipv4Addr,
+        /// Address that must stay outside the tunnel (e.g. a Tor bridge). Repeatable.
+        #[arg(long)]
+        bypass: Vec<Ipv4Addr>,
+        /// Also allow traffic to private LAN ranges
+        #[arg(long)]
+        allow_lan: bool,
+    },
+    /// Remove routes, DNS changes and the kill switch left by `up`
+    Down,
+}
+
+fn sudo_user_home() -> Option<PathBuf> {
+    let user = std::env::var("SUDO_USER").ok()?;
+    let pw = fs::read_to_string("/etc/passwd").ok()?;
+    pw.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 5 && f[0] == user).then(|| PathBuf::from(f[5]))
+    })
 }
 
 fn default_profile_path() -> Result<PathBuf> {
+    if let Some(home) = sudo_user_home() {
+        return Ok(home.join(".config/vegvisir/profile.vegvisir"));
+    }
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME not set; use --profile")?)
@@ -345,6 +373,52 @@ async fn test(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+async fn up(
+    ctx: Arc<Ctx>,
+    name: &str,
+    address: Ipv4Addr,
+    bypass: Vec<Ipv4Addr>,
+    allow_lan: bool,
+) -> Result<()> {
+    if !sys::is_root() {
+        bail!("`up` changes routes, DNS and firewall rules; run it with sudo");
+    }
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("bad device name");
+    }
+    let server: SocketAddr = ctx
+        .profile
+        .server
+        .parse()
+        .context("the profile's server must be IP:port for now (use `init --host <IPv4>`)")?;
+    let SocketAddr::V4(server) = server else {
+        bail!("IPv6 servers are not supported yet");
+    };
+    sys::cleanup_stale();
+    let phys = sys::route_for(Ipv4Addr::new(1, 1, 1, 1))
+        .context("no default route; are you online?")?
+        .1;
+    let mut sess = sys::Session::new(name);
+    for ip in std::iter::once(*server.ip()).chain(bypass.iter().copied()) {
+        if !ip.is_loopback() {
+            sess.add_bypass(ip)?;
+        }
+    }
+    let rules = sys::ruleset(name, *server.ip(), server.port(), &bypass, allow_lan);
+    tun::run(ctx, name, address, || {
+        sess.killswitch(&rules)?;
+        sess.route_all()?;
+        sess.dns(address, &phys)?;
+        info!("all traffic now goes through the tunnel; Ctrl+C restores normal networking");
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -368,7 +442,29 @@ async fn main() -> Result<()> {
         Cmd::Test => test(&Ctx::new(load_profile(&path)?)?).await,
         Cmd::Connect { listen } => connect(Arc::new(Ctx::new(load_profile(&path)?)?), listen).await,
         Cmd::Tun { name, address } => {
-            tun::run(Arc::new(Ctx::new(load_profile(&path)?)?), &name, address).await
+            tun::run(
+                Arc::new(Ctx::new(load_profile(&path)?)?),
+                &name,
+                address,
+                || Ok(()),
+            )
+            .await
         }
+        Cmd::Up {
+            name,
+            address,
+            bypass,
+            allow_lan,
+        } => {
+            up(
+                Arc::new(Ctx::new(load_profile(&path)?)?),
+                &name,
+                address,
+                bypass,
+                allow_lan,
+            )
+            .await
+        }
+        Cmd::Down => sys::down(),
     }
 }
