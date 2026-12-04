@@ -1,5 +1,9 @@
 //! Vegvisir request format: authenticated, replay-protected, padded.
+pub mod keys;
 pub mod session;
+pub mod v2;
+pub use v2::{Request, decode_v2, encode_v2, encode_v2_at};
+
 use anyhow::{Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use rand::{Rng, RngCore};
