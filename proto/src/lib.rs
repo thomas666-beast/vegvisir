@@ -1,5 +1,6 @@
 //! Vegvisir request format: authenticated, replay-protected, padded.
 pub mod keys;
+pub mod profile;
 pub mod session;
 pub mod v2;
 pub use v2::{Request, decode_v2, encode_v2, encode_v2_at};

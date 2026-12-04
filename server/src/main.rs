@@ -1,203 +1,413 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use std::{
-    fs::File,
-    io,
-    io::BufReader,
-    pin::Pin,
+    fs,
+    io::{BufReader, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::Arc,
-    task::{Context as TaskCx, Poll},
     time::Duration,
 };
-
-use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
-    io::{AsyncRead, AsyncWriteExt, ReadBuf, copy_bidirectional},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::{sleep, timeout},
 };
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{ServerConfig, pki_types::CertificateDer},
-    server::TlsStream,
+    rustls::{ServerConfig, version::TLS13},
 };
 use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, info, warn};
 use vegvisir_proto::{
-    Replay, decode,
+    Replay, Request, decode_v2,
+    keys::{self, KeyStore, to_hex},
+    profile::Profile,
     session::{STATUS_FAILED, STATUS_OK, STATUS_TIMEOUT, relay},
 };
 
-const STEP_TIMEOUT: Duration = Duration::from_secs(10);
-const TOR_TIMEOUT: Duration = Duration::from_secs(60);
-const DECOY_MAX_LIFETIME: Duration = Duration::from_secs(120);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_CONNS: usize = 512;
+const STEP: Duration = Duration::from_secs(10);
+const CONNECT: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(600);
+const DECOY_IDLE: Duration = Duration::from_secs(60);
+const STATUS_DENIED: u8 = 2;
+const MAX_CONNS: usize = 1024;
 
-struct Shared {
+#[derive(Parser)]
+#[command(name = "vegvisir-server", version, about = "Vegvisir tunnel server")]
+struct Cli {
+    /// Data directory (certificate, key, clients.db)
+    #[arg(long, global = true, default_value = "vegvisir-data")]
+    dir: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the certificate and data directory
+    Init {
+        /// Name or IP address clients will use to reach this server
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a client key and write its profile file
+    AddClient {
+        name: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// List clients
+    List,
+    /// Revoke a client (effective on its next connection)
+    Revoke { name: String },
+    /// Run the server
+    Run {
+        #[arg(long, default_value = "0.0.0.0:443")]
+        listen: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:9050")]
+        tor: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        decoy: SocketAddr,
+    },
+}
+
+fn cert_path(d: &Path) -> PathBuf {
+    d.join("cert.pem")
+}
+fn key_path(d: &Path) -> PathBuf {
+    d.join("key.pem")
+}
+fn db_path(d: &Path) -> PathBuf {
+    d.join("clients.db")
+}
+fn conf_path(d: &Path) -> PathBuf {
+    d.join("server.conf")
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+fn init(dir: &Path, host: &str, port: u16, force: bool) -> Result<()> {
+    if cert_path(dir).exists() && !force {
+        bail!("already initialised; --force replaces the certificate and invalidates all profiles");
+    }
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let ck = rcgen::generate_simple_self_signed(vec![host.to_string()])?;
+    write_private(&cert_path(dir), ck.cert.pem().as_bytes())?;
+    write_private(&key_path(dir), ck.key_pair.serialize_pem().as_bytes())?;
+    write_private(
+        &conf_path(dir),
+        format!("host={host}\nport={port}\n").as_bytes(),
+    )?;
+    println!("initialised {} for {host}:{port}", dir.display());
+    println!(
+        "next: vegvisir-server --dir {} add-client NAME",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn read_conf(dir: &Path) -> Result<(String, u16)> {
+    let text = fs::read_to_string(conf_path(dir)).context("not initialised; run `init` first")?;
+    let (mut host, mut port) = (None, None);
+    for l in text.lines() {
+        match l.split_once('=') {
+            Some(("host", v)) => host = Some(v.trim().to_string()),
+            Some(("port", v)) => port = Some(v.trim().parse::<u16>()?),
+            _ => {}
+        }
+    }
+    Ok((
+        host.context("server.conf: missing host")?,
+        port.context("server.conf: missing port")?,
+    ))
+}
+
+fn add_client(dir: &Path, name: &str, out: Option<PathBuf>) -> Result<()> {
+    let (host, port) = read_conf(dir)?;
+    let cert_pem = fs::read_to_string(cert_path(dir))?;
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.vegvisir")));
+    if out.exists() {
+        bail!("{} already exists", out.display());
+    }
+    let key = keys::add_client(&db_path(dir), name)?;
+    let profile = Profile {
+        server: format!("{host}:{port}"),
+        sni: host,
+        id: key.id,
+        secret: key.secret,
+        cert_pem,
+    };
+    write_private(&out, profile.render().as_bytes())?;
+    println!(
+        "client {name} created; profile written to {}",
+        out.display()
+    );
+    println!("this file contains the client's secret: transfer it over a trusted channel");
+    Ok(())
+}
+
+fn list(dir: &Path) -> Result<()> {
+    for k in keys::list(&db_path(dir))? {
+        let status = if k.revoked { "revoked" } else { "active" };
+        println!("{:<32} {}  {}", k.name, to_hex(&k.id), status);
+    }
+    Ok(())
+}
+
+fn revoke(dir: &Path, name: &str) -> Result<()> {
+    if keys::revoke(&db_path(dir), name)? {
+        println!("client {name} revoked");
+        Ok(())
+    } else {
+        bail!("no client named {name}")
+    }
+}
+
+fn denied_v4(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    v.is_loopback()
+        || v.is_private()
+        || v.is_link_local()
+        || v.is_unspecified()
+        || v.is_broadcast()
+        || v.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+fn denied_v6(v: Ipv6Addr) -> bool {
+    if let Some(m) = v.to_ipv4_mapped() {
+        return denied_v4(m);
+    }
+    let s = v.segments();
+    v.is_loopback()
+        || v.is_unspecified()
+        || v.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+}
+
+fn is_denied(host: &str, port: u16) -> bool {
+    if port == 0 {
+        return true;
+    }
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v)) => denied_v4(v),
+        Ok(IpAddr::V6(v)) => denied_v6(v),
+        Err(_) => false,
+    }
+}
+
+struct Cfg {
+    tor: SocketAddr,
+    decoy: SocketAddr,
+}
+
+async fn fallback<S>(tls: S, raw: Vec<u8>, decoy: SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Ok(Ok(mut d)) = timeout(STEP, TcpStream::connect(decoy)).await else {
+        return;
+    };
+    if d.write_all(&raw).await.is_err() {
+        return;
+    }
+    let _ = relay(tls, d, DECOY_IDLE).await;
+}
+
+async fn reply<S: AsyncWrite + Unpin>(tls: &mut S, code: u8) {
+    let _ = tls.write_all(&[code]).await;
+    let _ = tls.shutdown().await;
+}
+
+async fn tunnel<S>(mut tls: S, req: Request, tor: SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let id = to_hex(&req.client_id);
+    if is_denied(&req.host, req.port) {
+        info!(client = %id, "destination denied");
+        reply(&mut tls, STATUS_DENIED).await;
+        return;
+    }
+    let up = match timeout(
+        CONNECT,
+        Socks5Stream::connect(tor, (req.host.as_str(), req.port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s.into_inner(),
+        Ok(Err(e)) => {
+            debug!(client = %id, "tor connect failed: {e}");
+            reply(&mut tls, STATUS_FAILED).await;
+            return;
+        }
+        Err(_) => {
+            reply(&mut tls, STATUS_TIMEOUT).await;
+            return;
+        }
+    };
+    if tls.write_all(&[STATUS_OK]).await.is_err() {
+        return;
+    }
+    info!(client = %id, "tunnel open");
+    let r = relay(tls, up, IDLE).await;
+    debug!(client = %id, "tunnel closed: {r:?}");
+}
+
+async fn handle(
+    tcp: TcpStream,
     acceptor: TlsAcceptor,
-    secret: Vec<u8>,
-    replay: Replay,
-    tor: String,
-    decoy: String,
-}
-
-struct Tap<'a, R> {
-    inner: &'a mut R,
-    buf: Vec<u8>,
-}
-
-impl<'a, R> Tap<'a, R> {
-    fn new(inner: &'a mut R) -> Self {
-        Self {
-            inner,
-            buf: Vec::new(),
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for Tap<'_, R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskCx<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        let start = out.filled().len();
-        match Pin::new(&mut *me.inner).poll_read(cx, out) {
-            Poll::Ready(Ok(())) => {
-                me.buf.extend_from_slice(&out.filled()[start..]);
-                Poll::Ready(Ok(()))
+    store: Arc<KeyStore>,
+    replay: Arc<Replay>,
+    cfg: Arc<Cfg>,
+) {
+    let _ = tcp.set_nodelay(true);
+    let mut tls = match timeout(STEP, acceptor.accept(tcp)).await {
+        Ok(Ok(t)) => t,
+        _ => return,
+    };
+    let mut raw = Vec::new();
+    let res = timeout(STEP, decode_v2(&mut tls, &mut raw, &store, &replay)).await;
+    match res {
+        Ok(Ok(req)) => tunnel(tls, req, cfg.tor).await,
+        other => {
+            if let Ok(Err(e)) = &other {
+                debug!("rejected: {e}");
             }
-            other => other,
+            fallback(tls, raw, cfg.decoy).await;
         }
     }
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor> {
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(File::open(cert).context("open cert")?))
-            .collect::<Result<_, _>>()?;
-    let key =
-        rustls_pemfile::private_key(&mut BufReader::new(File::open(key).context("open key")?))?
-            .ok_or_else(|| anyhow!("no private key in file"))?;
-    let cfg = ServerConfig::builder()
+async fn run(dir: &Path, listen: SocketAddr, tor: SocketAddr, decoy: SocketAddr) -> Result<()> {
+    let certs = rustls_pemfile::certs(&mut BufReader::new(fs::File::open(cert_path(dir))?))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key_path(dir))?))?
+        .context("no private key in key.pem")?;
+    let mut tls_cfg = ServerConfig::builder_with_protocol_versions(&[&TLS13])
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    Ok(TlsAcceptor::from(Arc::new(cfg)))
-}
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
 
-async fn fallback(mut tls: TlsStream<TcpStream>, seen: Vec<u8>, decoy: &str) -> Result<()> {
-    let mut d = timeout(STEP_TIMEOUT, TcpStream::connect(decoy))
-        .await
-        .context("decoy connect timeout")??;
-    d.write_all(&seen).await?;
-    timeout(DECOY_MAX_LIFETIME, copy_bidirectional(&mut tls, &mut d))
-        .await
-        .context("decoy session too long")??;
-    Ok(())
-}
+    let store = Arc::new(KeyStore::open(db_path(dir))?);
+    let replay = Arc::new(Replay::new());
+    let cfg = Arc::new(Cfg { tor, decoy });
+    let limit = Arc::new(Semaphore::new(MAX_CONNS));
 
-async fn handle(tcp: TcpStream, sh: Arc<Shared>) -> Result<()> {
-    tcp.set_nodelay(true)?;
-    let mut tls = timeout(STEP_TIMEOUT, sh.acceptor.accept(tcp))
-        .await
-        .context("tls handshake timeout")??;
-
-    let mut tap = Tap::new(&mut tls);
-    let parsed = timeout(STEP_TIMEOUT, decode(&mut tap, &sh.secret, &sh.replay)).await;
-    let seen = std::mem::take(&mut tap.buf);
-
-    let (host, port) = match parsed {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            debug!("rejected: {e:#}");
-            return fallback(tls, seen, &sh.decoy).await;
+    let listener = TcpListener::bind(listen).await?;
+    info!("listening on {listen}, tor {tor}, decoy {decoy}");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down");
+                return Ok(());
+            }
+            acc = listener.accept() => {
+                let (tcp, _) = match acc {
+                    Ok(x) => x,
+                    Err(e) => {
+                        warn!("accept failed: {e}");
+                        sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let (a, s, r, c) = (acceptor.clone(), store.clone(), replay.clone(), cfg.clone());
+                tokio::spawn(async move {
+                    handle(tcp, a, s, r, c).await;
+                    drop(permit);
+                });
+            }
         }
-        Err(_) => {
-            debug!("request timeout");
-            return fallback(tls, seen, &sh.decoy).await;
-        }
-    };
-
-    let connected = timeout(
-        TOR_TIMEOUT,
-        Socks5Stream::connect(sh.tor.as_str(), (host.as_str(), port)),
-    )
-    .await;
-    let tor = match connected {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let _ = tls.write_all(&[STATUS_FAILED]).await;
-            let _ = tls.flush().await;
-            return Err(e.into());
-        }
-        Err(_) => {
-            let _ = tls.write_all(&[STATUS_TIMEOUT]).await;
-            let _ = tls.flush().await;
-            bail!("tor connect timeout");
-        }
-    };
-    tls.write_all(&[STATUS_OK]).await?;
-    tls.flush().await?;
-    relay(tls, tor, IDLE_TIMEOUT).await?;
-    Ok(())
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Init { host, port, force } => init(&cli.dir, &host, port, force),
+        Cmd::AddClient { name, out } => add_client(&cli.dir, &name, out),
+        Cmd::List => list(&cli.dir),
+        Cmd::Revoke { name } => revoke(&cli.dir, &name),
+        Cmd::Run { listen, tor, decoy } => run(&cli.dir, listen, tor, decoy).await,
+    }
+}
 
-    let listen = env_or("VEGVISIR_LISTEN", "127.0.0.1:8443");
-    let cert = env_or("VEGVISIR_CERT", "certs/cert.pem");
-    let key = env_or("VEGVISIR_KEY", "certs/key.pem");
-    let secret_path = env_or("VEGVISIR_SECRET_FILE", "secret.key");
-    let tor = env_or("VEGVISIR_TOR", "127.0.0.1:9050");
-    let decoy = env_or("VEGVISIR_DECOY", "127.0.0.1:8080");
+#[cfg(test)]
+mod tests {
+    use super::is_denied;
 
-    let secret = std::fs::read_to_string(&secret_path)
-        .with_context(|| format!("read {secret_path}"))?
-        .trim()
-        .as_bytes()
-        .to_vec();
-    if secret.len() < 32 {
-        bail!("secret must be at least 32 characters");
+    #[test]
+    fn private_and_local_destinations_are_denied() {
+        for h in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.5",
+            "172.16.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+            "LOCALHOST.",
+            "printer.local",
+            "db.internal",
+            "224.0.0.1",
+        ] {
+            assert!(is_denied(h, 80), "{h} should be denied");
+        }
+        assert!(is_denied("example.com", 0));
     }
 
-    let shared = Arc::new(Shared {
-        acceptor: load_tls(&cert, &key)?,
-        secret,
-        replay: Replay::new(),
-        tor,
-        decoy,
-    });
-    let limit = Arc::new(Semaphore::new(MAX_CONNS));
-    let listener = TcpListener::bind(&listen).await?;
-    info!("vegvisir-server listening on {listen}");
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => { info!("shutting down"); return Ok(()); }
-            res = listener.accept() => {
-                let (sock, peer) = match res {
-                    Ok(v) => v,
-                    Err(e) => { warn!("accept failed: {e}"); sleep(Duration::from_millis(100)).await; continue; }
-                };
-                let Ok(permit) = limit.clone().try_acquire_owned() else {
-                    debug!("connection limit reached");
-                    continue;
-                };
-                let sh = shared.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = handle(sock, sh).await {
-                        debug!("{peer}: {e:#}");
-                    }
-                });
-            }
+    #[test]
+    fn public_destinations_are_allowed() {
+        for h in ["example.com", "8.8.8.8", "2606:4700::1111", "abc.onion"] {
+            assert!(!is_denied(h, 443), "{h} should be allowed");
         }
     }
 }
