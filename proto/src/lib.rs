@@ -1,4 +1,5 @@
 //! Vegvisir request format: authenticated, replay-protected, padded.
+pub mod session;
 use anyhow::{Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use rand::{Rng, RngCore};
@@ -35,7 +36,7 @@ pub fn encode_at(key: &[u8], host: &str, port: u16, ts: u64) -> Result<Vec<u8>> 
     let mut rng = rand::thread_rng();
     let mut nonce = [0u8; 16];
     rng.fill_bytes(&mut nonce);
-    let pad_len: usize = rng.gen_range(0..64);
+    let pad_len: usize = rng.gen_range(0..512);
     let mut pad = vec![0u8; pad_len];
     rng.fill_bytes(&mut pad);
 

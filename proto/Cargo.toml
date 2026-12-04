@@ -8,7 +8,7 @@ anyhow = "1.0.105"
 hmac = "0.12"
 rand = "0.8"
 sha2 = "0.10"
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "macros", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

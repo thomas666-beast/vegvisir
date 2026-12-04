@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
@@ -18,8 +18,11 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 use tracing::{debug, info, warn};
+use vegvisir_proto::session::{STATUS_OK, relay};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const STATUS_WAIT: Duration = Duration::from_secs(90);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 struct Shared {
     connector: TlsConnector,
@@ -86,7 +89,11 @@ async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-async fn connect_upstream(sh: &Shared, host: &str, port: u16) -> Result<TlsStream<TcpStream>> {
+async fn connect_upstream(
+    sh: &Shared,
+    host: &str,
+    port: u16,
+) -> Result<(TlsStream<TcpStream>, u8)> {
     let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(&sh.server))
         .await
         .context("server connect timeout")??;
@@ -97,7 +104,12 @@ async fn connect_upstream(sh: &Shared, host: &str, port: u16) -> Result<TlsStrea
     let req = vegvisir_proto::encode(&sh.secret, host, port)?;
     tls.write_all(&req).await?;
     tls.flush().await?;
-    Ok(tls)
+
+    let mut status = [0u8; 1];
+    timeout(STATUS_WAIT, tls.read_exact(&mut status))
+        .await
+        .context("status timeout")??;
+    Ok((tls, status[0]))
 }
 
 async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> Result<()> {
@@ -105,15 +117,19 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> Result<()> {
     let (host, port) = timeout(STEP_TIMEOUT, socks_handshake(&mut client))
         .await
         .context("socks timeout")??;
-    let mut up = match connect_upstream(&sh, &host, port).await {
+    let (up, status) = match connect_upstream(&sh, &host, port).await {
         Ok(u) => u,
         Err(e) => {
             let _ = reply(&mut client, 5).await;
             return Err(e);
         }
     };
+    if status != STATUS_OK {
+        let _ = reply(&mut client, status).await;
+        bail!("server returned status {status}");
+    }
     reply(&mut client, 0).await?;
-    copy_bidirectional(&mut client, &mut up).await?;
+    relay(client, up, IDLE_TIMEOUT).await?;
     Ok(())
 }
 

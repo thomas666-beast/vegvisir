@@ -1,6 +1,7 @@
-use std::{fs::File, io::BufReader};
 use std::{
+    fs::File,
     io,
+    io::BufReader,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskCx, Poll},
@@ -21,11 +22,15 @@ use tokio_rustls::{
 };
 use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, info, warn};
-use vegvisir_proto::{Replay, decode};
+use vegvisir_proto::{
+    Replay, decode,
+    session::{STATUS_FAILED, STATUS_OK, STATUS_TIMEOUT, relay},
+};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const TOR_TIMEOUT: Duration = Duration::from_secs(60);
 const DECOY_MAX_LIFETIME: Duration = Duration::from_secs(120);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CONNS: usize = 512;
 
 struct Shared {
@@ -118,14 +123,27 @@ async fn handle(tcp: TcpStream, sh: Arc<Shared>) -> Result<()> {
         }
     };
 
-    let mut tor = timeout(
+    let connected = timeout(
         TOR_TIMEOUT,
         Socks5Stream::connect(sh.tor.as_str(), (host.as_str(), port)),
     )
-    .await
-    .context("tor connect timeout")??;
-
-    copy_bidirectional(&mut tls, &mut tor).await?;
+    .await;
+    let tor = match connected {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = tls.write_all(&[STATUS_FAILED]).await;
+            let _ = tls.flush().await;
+            return Err(e.into());
+        }
+        Err(_) => {
+            let _ = tls.write_all(&[STATUS_TIMEOUT]).await;
+            let _ = tls.flush().await;
+            bail!("tor connect timeout");
+        }
+    };
+    tls.write_all(&[STATUS_OK]).await?;
+    tls.flush().await?;
+    relay(tls, tor, IDLE_TIMEOUT).await?;
     Ok(())
 }
 
