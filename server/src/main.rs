@@ -74,6 +74,9 @@ enum Cmd {
         tor: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:8080")]
         decoy: SocketAddr,
+        /// Where traffic leaves: tor (anonymising) or direct (no anonymity)
+        #[arg(long, value_enum, default_value_t = ExitKind::Tor)]
+        exit: ExitKind,
     },
 }
 
@@ -234,9 +237,53 @@ fn is_denied(host: &str, port: u16) -> bool {
 }
 
 // server/src/main.rs
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum ExitKind {
+    Tor,
+    Direct,
+}
+
+fn denied_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => denied_v4(v),
+        IpAddr::V6(v) => denied_v6(v),
+    }
+}
+
+async fn direct_connect(
+    host: &str,
+    port: u16,
+    deny: impl Fn(IpAddr) -> bool,
+) -> std::io::Result<TcpStream> {
+    let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let ok: Vec<SocketAddr> = all.iter().copied().filter(|a| !deny(a.ip())).collect();
+    if ok.is_empty() {
+        return Err(if all.is_empty() {
+            std::io::Error::other("name has no addresses")
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "only private addresses",
+            )
+        });
+    }
+    let mut last = std::io::Error::other("no address");
+    for a in ok {
+        match TcpStream::connect(a).await {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 #[derive(Clone, Copy)]
 enum Exit {
     Tor(SocketAddr),
+    Direct,
 }
 
 impl Exit {
@@ -246,6 +293,7 @@ impl Exit {
                 .await
                 .map(|s| s.into_inner())
                 .map_err(std::io::Error::other),
+            Exit::Direct => direct_connect(host, port, denied_ip).await,
         }
     }
 }
@@ -287,7 +335,12 @@ where
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             debug!(client = %id, "exit connect failed: {e}");
-            reply(&mut tls, STATUS_FAILED).await;
+            let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                STATUS_DENIED
+            } else {
+                STATUS_FAILED
+            };
+            reply(&mut tls, code).await;
             return;
         }
         Err(_) => {
@@ -328,7 +381,13 @@ async fn handle(
     }
 }
 
-async fn run(dir: &Path, listen: SocketAddr, tor: SocketAddr, decoy: SocketAddr) -> Result<()> {
+async fn run(
+    dir: &Path,
+    listen: SocketAddr,
+    tor: SocketAddr,
+    decoy: SocketAddr,
+    exit_kind: ExitKind,
+) -> Result<()> {
     let certs = rustls_pemfile::certs(&mut BufReader::new(fs::File::open(cert_path(dir))?))
         .collect::<std::io::Result<Vec<_>>>()?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key_path(dir))?))?
@@ -341,14 +400,18 @@ async fn run(dir: &Path, listen: SocketAddr, tor: SocketAddr, decoy: SocketAddr)
 
     let store = Arc::new(KeyStore::open(db_path(dir))?);
     let replay = Arc::new(Replay::new());
-    let cfg = Arc::new(Cfg {
-        exit: Exit::Tor(tor),
-        decoy,
-    });
+    let exit = match exit_kind {
+        ExitKind::Tor => Exit::Tor(tor),
+        ExitKind::Direct => {
+            warn!("direct exit: traffic leaves from this server's own IP, no anonymity");
+            Exit::Direct
+        }
+    };
+    let cfg = Arc::new(Cfg { exit, decoy });
     let limit = Arc::new(Semaphore::new(MAX_CONNS));
 
     let listener = TcpListener::bind(listen).await?;
-    info!("listening on {listen}, tor {tor}, decoy {decoy}");
+    info!("listening on {listen}, exit {exit_kind:?}, tor {tor}, decoy {decoy}");
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -389,7 +452,12 @@ async fn main() -> Result<()> {
         Cmd::AddClient { name, out } => add_client(&cli.dir, &name, out),
         Cmd::List => list(&cli.dir),
         Cmd::Revoke { name } => revoke(&cli.dir, &name),
-        Cmd::Run { listen, tor, decoy } => run(&cli.dir, listen, tor, decoy).await,
+        Cmd::Run {
+            listen,
+            tor,
+            decoy,
+            exit,
+        } => run(&cli.dir, listen, tor, decoy, exit).await,
     }
 }
 
@@ -427,5 +495,44 @@ mod tests {
         for h in ["example.com", "8.8.8.8", "2606:4700::1111", "abc.onion"] {
             assert!(!is_denied(h, 443), "{h} should be allowed");
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::{Exit, direct_connect};
+    use std::io::ErrorKind;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn direct_refuses_names_that_resolve_to_private_addresses() {
+        let e = Exit::Direct.connect("localhost", 80).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn direct_refuses_private_literal_addresses() {
+        let e = Exit::Direct.connect("127.0.0.1", 80).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn direct_connects_when_the_filter_allows_it() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move { l.accept().await.is_ok() });
+        direct_connect("127.0.0.1", port, |_| false).await.unwrap();
+        assert!(accept.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn direct_reports_failure_for_a_closed_port() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let e = direct_connect("127.0.0.1", port, |_| false)
+            .await
+            .unwrap_err();
+        assert_ne!(e.kind(), ErrorKind::PermissionDenied);
     }
 }
