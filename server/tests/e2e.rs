@@ -120,6 +120,10 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with("tor").await
+    }
+
+    async fn start_with(exit: &str) -> Self {
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -150,6 +154,7 @@ impl Harness {
             .arg(&dir)
             .args(["run", "--listen"])
             .arg(format!("127.0.0.1:{port}"))
+            .args(["--exit", exit])
             .arg("--tor")
             .arg(tor.to_string())
             .arg("--decoy")
@@ -342,6 +347,52 @@ async fn revoking_one_client_is_live_and_keeps_the_other() {
             .unwrap();
         assert_eq!(read_all(&mut c).await, b"DECOY");
         open_and_echo(&h, &h.bob, "b2.invalid").await;
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn direct_exit_denies_private_literal_addresses() {
+    timeout(Duration::from_secs(30), async {
+        let h = Harness::start_with("direct").await;
+        let mut c = h.connect().await;
+        c.write_all(&req(&h.alice, "127.0.0.1", 22)).await.unwrap();
+        let mut st = [0u8; 1];
+        c.read_exact(&mut st).await.unwrap();
+        assert_eq!(st[0], 2);
+        assert!(h.tor_log().is_empty());
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn direct_exit_denies_localhost_names() {
+    timeout(Duration::from_secs(30), async {
+        let h = Harness::start_with("direct").await;
+        let mut c = h.connect().await;
+        c.write_all(&req(&h.alice, "localhost", 22)).await.unwrap();
+        let mut st = [0u8; 1];
+        c.read_exact(&mut st).await.unwrap();
+        assert_eq!(st[0], 2);
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn direct_exit_failure_never_touches_tor() {
+    timeout(Duration::from_secs(30), async {
+        let h = Harness::start_with("direct").await;
+        let mut c = h.connect().await;
+        c.write_all(&req(&h.alice, "refuse.invalid", 80))
+            .await
+            .unwrap();
+        let mut st = [0u8; 1];
+        c.read_exact(&mut st).await.unwrap();
+        assert_eq!(st[0], STATUS_FAILED);
+        assert!(h.tor_log().is_empty());
     })
     .await
     .expect("timed out");
