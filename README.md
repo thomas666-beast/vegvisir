@@ -386,7 +386,7 @@ vegvisir-server --dir /var/lib/vegvisir-bridge add-client laptop --out bridge.ve
 vegvisir-server --dir /var/lib/vegvisir-bridge run --listen 0.0.0.0:443 --exit relay --relay EXIT_IP:443
 ```
 
-The bridge has its own client list and its own revocation. Revoking someone on the bridge stops them from reaching the exit through it. A service file for the bridge is not included in `deploy/` yet.
+The bridge has its own client list and its own revocation. Revoking someone on the bridge stops them from reaching the exit through it. To run it as a service, see [Run the bridge as a service](#run-the-bridge-as-a-service).
 
 **3. On your computer.** Install the exit profile as usual, then attach the bridge profile to it:
 
@@ -400,6 +400,48 @@ vegvisir-client test
 `attach-bridge` merges the two files into one profile that knows both servers. `info` now shows a `bridge` line, and `test` prints the route as `bridge ... -> exit ...`. After that, `connect` and `up` work exactly as before. Old clients that do not know about bridges refuse the merged profile instead of silently skipping the bridge.
 
 To remove the bridge, import the original exit profile again with `import --force`.
+
+### Run the bridge as a service
+
+The service template `deploy/vegvisir@.service` works for a bridge. Use the instance name `relay`. Do this on the bridge VPS, after the decoy site from [Setting up a real server](#setting-up-a-real-server-vps) (steps 1 to 4, without Tor; a bridge does not need Tor). Replace `BRIDGE_IP` with the bridge's address and `EXIT_IP` with the exit's.
+
+**1. Create the user and folders**
+
+```bash
+sudo useradd --system --home /var/lib/vegvisir/relay --shell /usr/sbin/nologin vegvisir-relay
+sudo install -d -m 755 /var/lib/vegvisir /etc/vegvisir
+sudo install -d -o vegvisir-relay -g vegvisir-relay -m 700 /var/lib/vegvisir/relay
+```
+
+**2. Create the certificate and the first client**
+
+```bash
+sudo -u vegvisir-relay vegvisir-server --dir /var/lib/vegvisir/relay init --host BRIDGE_IP --port 443
+sudo -u vegvisir-relay vegvisir-server --dir /var/lib/vegvisir/relay add-client laptop --out /var/lib/vegvisir/relay/laptop.vegvisir
+```
+
+**3. Install the settings and start it**
+
+```bash
+sudo install -m 644 deploy/relay.env.example /etc/vegvisir/relay.env
+sudoedit /etc/vegvisir/relay.env
+sudo install -m 644 deploy/vegvisir@.service /etc/systemd/system/vegvisir@.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vegvisir@relay
+sudo journalctl -u vegvisir@relay -f
+```
+
+In `relay.env`, replace `EXIT_IP:443` in the `EXTRA_ARGS` line with the exit's real IPv4 address and port. The log should say that every tunnel is forwarded to that address. Hand the profile `laptop.vegvisir` to the user as in step 7 of the server setup. It is the **bridge** profile, used with `attach-bridge`.
+
+**4. Optional: limit what the bridge can reach.** The guard file `deploy/nftables-guard.conf` does not know the bridge user. `deploy/nftables-guard-relay.conf.example` lets that user talk locally and connect only to the exit:
+
+```bash
+cp deploy/nftables-guard-relay.conf.example deploy/nftables-guard-relay.conf
+sudoedit deploy/nftables-guard-relay.conf
+sudo nft -f deploy/nftables-guard-relay.conf
+```
+
+Replace `EXIT_IP` (and the port, if it is not 443) in the file first. Without this file, the bridge user is not restricted. A bridge cannot share a port with another instance on the same machine, so give it its own VPS.
 
 ### Try it on one computer first
 
@@ -425,7 +467,7 @@ Then `curl --socks5-hostname 127.0.0.1:1083 https://check.torproject.org/api/ip`
 
 ### Limits
 
-- Tested on one computer and in the automated tests only. It has not been tested across real machines.
+- Tested on one computer and in the automated tests only. It has not been tested across real machines. The service file settings and the guard example have not been tried on a real VPS.
 - `up` with a bridge is **untested**. In that mode the kill switch allows only the bridge's address. Try it first on a spare machine or VM, with a second terminal ready for `sudo vegvisir-client down`.
 - One bridge, one fixed exit. There are no chains of bridges.
 

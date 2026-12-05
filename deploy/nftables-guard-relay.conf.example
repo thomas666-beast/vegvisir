@@ -1,0 +1,18 @@
+# deploy/nftables-guard-relay.conf.example
+# Optional second layer for a bridge (service user "vegvisir-relay").
+# It may talk locally, answer connections, and connect ONLY to the exit.
+# Copy to nftables-guard-relay.conf, replace EXIT_IP and the port, then load:
+#   sudo nft -f deploy/nftables-guard-relay.conf
+# Loading it again is safe: the table is recreated each time.
+table inet vegvisir_guard_relay {}
+delete table inet vegvisir_guard_relay
+table inet vegvisir_guard_relay {
+  chain out {
+    type filter hook output priority 0; policy accept;
+
+    meta skuid "vegvisir-relay" oifname "lo" accept
+    meta skuid "vegvisir-relay" ct state established,related accept
+    meta skuid "vegvisir-relay" ip daddr EXIT_IP tcp dport 443 accept
+    meta skuid "vegvisir-relay" counter drop
+  }
+}
