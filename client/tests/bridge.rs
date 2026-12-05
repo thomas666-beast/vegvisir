@@ -99,6 +99,15 @@ struct Harness {
 
 impl Harness {
     async fn start(bridge_key_valid: bool) -> Self {
+        for _ in 0..5 {
+            if let Some(h) = Self::try_start(bridge_key_valid).await {
+                return h;
+            }
+        }
+        panic!("client did not start after 5 attempts");
+    }
+
+    async fn try_start(bridge_key_valid: bool) -> Option<Self> {
         let proxy_port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -154,7 +163,7 @@ impl Harness {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn client");
-        let h = Harness {
+        let mut h = Harness {
             child,
             proxy,
             dir,
@@ -162,12 +171,29 @@ impl Harness {
             exit_seen,
         };
         for _ in 0..100 {
-            if TcpStream::connect(proxy).await.is_ok() {
-                return h;
+            if matches!(h.child.try_wait(), Ok(Some(_))) {
+                return None;
+            }
+            if h.probe().await {
+                return Some(h);
             }
             sleep(Duration::from_millis(100)).await;
         }
-        panic!("client did not start");
+        None
+    }
+
+    async fn probe(&self) -> bool {
+        let work = async {
+            let mut s = TcpStream::connect(self.proxy).await.ok()?;
+            s.write_all(&[5, 1, 0]).await.ok()?;
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).await.ok()?;
+            Some(m == [5, 0])
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), work).await,
+            Ok(Some(true))
+        )
     }
 }
 

@@ -124,6 +124,15 @@ impl Harness {
     }
 
     async fn start_with(exit: &str) -> Self {
+        for _ in 0..5 {
+            if let Some(h) = Self::try_start(exit).await {
+                return h;
+            }
+        }
+        panic!("server did not start after 5 attempts");
+    }
+
+    async fn try_start(exit: &str) -> Option<Self> {
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -166,7 +175,7 @@ impl Harness {
             .spawn()
             .expect("spawn server");
 
-        let h = Harness {
+        let mut h = Harness {
             child,
             port,
             dir,
@@ -175,12 +184,47 @@ impl Harness {
             log,
         };
         for _ in 0..100 {
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return h;
+            if matches!(h.child.try_wait(), Ok(Some(_))) {
+                return None;
+            }
+            if h.try_tls().await {
+                return Some(h);
             }
             sleep(Duration::from_millis(100)).await;
         }
-        panic!("server did not start");
+        None
+    }
+
+    async fn try_tls(&self) -> bool {
+        let mut roots = RootCertStore::empty();
+        let der = match rustls_pemfile::certs(&mut self.alice.cert_pem.as_bytes()).next() {
+            Some(Ok(d)) => d,
+            _ => return false,
+        };
+        if roots.add(der).is_err() {
+            return false;
+        }
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = match timeout(
+            Duration::from_secs(1),
+            TcpStream::connect(("127.0.0.1", self.port)),
+        )
+        .await
+        {
+            Ok(Ok(t)) => t,
+            _ => return false,
+        };
+        let name = ServerName::try_from("localhost").unwrap();
+        matches!(
+            timeout(
+                Duration::from_secs(2),
+                TlsConnector::from(Arc::new(cfg)).connect(name, tcp)
+            )
+            .await,
+            Ok(Ok(_))
+        )
     }
 
     async fn connect(&self) -> TlsStream<TcpStream> {
