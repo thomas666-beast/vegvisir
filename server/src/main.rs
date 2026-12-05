@@ -171,9 +171,12 @@ fn add_client(dir: &Path, name: &str, out: Option<PathBuf>) -> Result<()> {
 }
 
 fn list(dir: &Path) -> Result<()> {
+    let mut out = std::io::stdout().lock();
     for k in keys::list(&db_path(dir))? {
         let status = if k.revoked { "revoked" } else { "active" };
-        println!("{:<32} {}  {}", k.name, to_hex(&k.id), status);
+        if writeln!(out, "{:<32} {}  {}", k.name, to_hex(&k.id), status).is_err() {
+            break;
+        }
     }
     Ok(())
 }

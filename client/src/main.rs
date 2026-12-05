@@ -433,10 +433,14 @@ async fn main() -> Result<()> {
         Cmd::Import { file, force } => import(&file, &path, force),
         Cmd::Info => {
             let p = load_profile(&path)?;
-            println!("profile : {}", path.display());
-            println!("server  : {}", p.server);
-            println!("sni     : {}", p.sni);
-            println!("key id  : {}", to_hex(&p.id));
+            let text = format!(
+                "profile : {}\nserver  : {}\nsni     : {}\nkey id  : {}\n",
+                path.display(),
+                p.server,
+                p.sni,
+                to_hex(&p.id)
+            );
+            let _ = std::io::stdout().write_all(text.as_bytes());
             Ok(())
         }
         Cmd::Test => test(&Ctx::new(load_profile(&path)?)?).await,

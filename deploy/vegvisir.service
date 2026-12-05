@@ -6,8 +6,10 @@ Wants=network-online.target
 [Service]
 User=vegvisir
 Group=vegvisir
-EnvironmentFile=/etc/vegvisir/server.env
-ExecStart=/usr/local/bin/vegvisir-server
+StateDirectory=vegvisir
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/vegvisir-server --dir /var/lib/vegvisir run --listen 0.0.0.0:443 --tor 127.0.0.1:9050 --decoy 127.0.0.1:8080
+Environment=RUST_LOG=info
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
