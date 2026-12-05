@@ -13,21 +13,20 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::{sleep, timeout},
 };
 use tokio_rustls::{
     TlsConnector,
-    client::TlsStream,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName, version::TLS13},
 };
 use tracing::{debug, info, warn};
 use vegvisir_proto::{
     encode_v2,
     keys::to_hex,
-    profile::Profile,
+    profile::{Bridge, Profile},
     session::{STATUS_FAILED, STATUS_OK, STATUS_TIMEOUT, relay},
 };
 
@@ -57,6 +56,8 @@ enum Cmd {
     },
     /// Show which server the profile points to
     Info,
+    /// Put a bridge in front of the server: the argument is a plain profile issued by the bridge's admin
+    AttachBridge { file: PathBuf },
     /// Check that the whole chain works (client -> server -> Tor -> internet)
     Test,
     /// Run the local SOCKS5 proxy
@@ -148,42 +149,120 @@ fn import(file: &Path, dest: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+const BRIDGE_HOST: &str = "relay.invalid";
+const BRIDGE_PORT: u16 = 443;
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+type Tunnel = Box<dyn Stream>;
+
+fn write_profile(p: &Profile, dest: &Path) -> Result<()> {
+    let tmp = dest.with_extension("tmp");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(&tmp)?.write_all(p.render().as_bytes())?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn attach_bridge(bridge_file: &Path, dest: &Path) -> Result<()> {
+    let text = fs::read_to_string(bridge_file)
+        .with_context(|| format!("cannot read {}", bridge_file.display()))?;
+    let b = Profile::parse(&text)?;
+    if b.bridge.is_some() {
+        bail!("that file is itself a bridged profile; use the plain profile issued by the bridge");
+    }
+    let mut p = load_profile(dest)?;
+    p.bridge = Some(Bridge {
+        server: b.server,
+        sni: b.sni,
+        id: b.id,
+        secret: b.secret,
+        cert_pem: b.cert_pem,
+    });
+    write_profile(&p, dest)?;
+    let hop = p.first_hop().to_string();
+    println!("bridge attached: client -> {hop} -> {}", p.server);
+    Ok(())
+}
+
+fn connector_for(cert_pem: &str, sni: &str) -> Result<(TlsConnector, ServerName<'static>)> {
+    let mut roots = RootCertStore::empty();
+    let mut n = 0;
+    for c in rustls_pemfile::certs(&mut cert_pem.as_bytes()) {
+        roots.add(c?)?;
+        n += 1;
+    }
+    if n == 0 {
+        bail!("profile contains no certificate");
+    }
+    let cfg = ClientConfig::builder_with_protocol_versions(&[&TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(sni.to_string()).context("bad sni in profile")?;
+    Ok((TlsConnector::from(Arc::new(cfg)), name))
+}
+
 struct Ctx {
     profile: Profile,
     connector: TlsConnector,
     name: ServerName<'static>,
+    bridge: Option<(TlsConnector, ServerName<'static>)>,
 }
 
 impl Ctx {
     fn new(profile: Profile) -> Result<Self> {
-        let mut roots = RootCertStore::empty();
-        let mut n = 0;
-        for c in rustls_pemfile::certs(&mut profile.cert_pem.as_bytes()) {
-            roots.add(c?)?;
-            n += 1;
-        }
-        if n == 0 {
-            bail!("profile contains no certificate");
-        }
-        let cfg = ClientConfig::builder_with_protocol_versions(&[&TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let name = ServerName::try_from(profile.sni.clone()).context("bad sni in profile")?;
+        let (connector, name) = connector_for(&profile.cert_pem, &profile.sni)?;
+        let bridge = profile
+            .bridge
+            .as_ref()
+            .map(|b| connector_for(&b.cert_pem, &b.sni).context("bad bridge entry in profile"))
+            .transpose()?;
         Ok(Self {
             profile,
-            connector: TlsConnector::from(Arc::new(cfg)),
+            connector,
             name,
+            bridge,
         })
     }
 
-    /// Opens a tunnel; returns the TLS stream and the server's status byte.
-    async fn open(&self, host: &str, port: u16) -> Result<(TlsStream<TcpStream>, u8)> {
-        let tcp = timeout(STEP, TcpStream::connect(self.profile.server.as_str()))
+    /// Opens a tunnel; returns the stream and the exit server's status byte.
+    /// With a bridge: TLS to the bridge first, then TLS to the exit inside it.
+    async fn open(&self, host: &str, port: u16) -> Result<(Tunnel, u8)> {
+        let tcp = timeout(STEP, TcpStream::connect(self.profile.first_hop()))
             .await
             .context("timed out connecting to server")?
             .context("cannot connect to server")?;
         let _ = tcp.set_nodelay(true);
-        let mut tls = timeout(STEP, self.connector.connect(self.name.clone(), tcp))
+        let mut link: Tunnel = Box::new(tcp);
+        if let (Some(b), Some((conn, bname))) = (&self.profile.bridge, &self.bridge) {
+            let mut outer = timeout(STEP, conn.connect(bname.clone(), link))
+                .await
+                .context("TLS handshake with the bridge timed out")?
+                .context(
+                    "TLS handshake with the bridge failed (wrong bridge certificate in profile?)",
+                )?;
+            let req = encode_v2(&b.id, &b.secret, BRIDGE_HOST, BRIDGE_PORT)?;
+            outer.write_all(&req).await?;
+            let mut st = [0u8; 1];
+            timeout(STEP, outer.read_exact(&mut st))
+                .await
+                .context("bridge did not answer")?
+                .context("bridge closed the connection")?;
+            if st[0] != STATUS_OK {
+                bail!(
+                    "bridge did not forward the connection (status {}; check the bridge credentials and that the bridge can reach the exit)",
+                    st[0]
+                );
+            }
+            link = Box::new(outer);
+        }
+        let mut tls = timeout(STEP, self.connector.connect(self.name.clone(), link))
             .await
             .context("TLS handshake timed out")?
             .context("TLS handshake failed (wrong certificate in profile?)")?;
@@ -193,7 +272,7 @@ impl Ctx {
         tls.read_exact(&mut st)
             .await
             .context("server closed the connection")?;
-        Ok((tls, st[0]))
+        Ok((Box::new(tls), st[0]))
     }
 }
 
@@ -392,9 +471,9 @@ async fn up(
     }
     let server: SocketAddr = ctx
         .profile
-        .server
+        .first_hop()
         .parse()
-        .context("the profile's server must be IP:port for now (use `init --host <IPv4>`)")?;
+        .context("the profile's first hop (the bridge if set, else the server) must be IP:port for now (use `init --host <IPv4>`)")?;
     let SocketAddr::V4(server) = server else {
         bail!("IPv6 servers are not supported yet");
     };
@@ -431,6 +510,7 @@ async fn main() -> Result<()> {
     let path = profile_path(&cli.profile)?;
     match cli.cmd {
         Cmd::Import { file, force } => import(&file, &path, force),
+        Cmd::AttachBridge { file } => attach_bridge(&file, &path),
         Cmd::Info => {
             let p = load_profile(&path)?;
             let text = format!(
