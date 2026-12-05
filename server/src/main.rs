@@ -233,8 +233,25 @@ fn is_denied(host: &str, port: u16) -> bool {
     }
 }
 
+// server/src/main.rs
+#[derive(Clone, Copy)]
+enum Exit {
+    Tor(SocketAddr),
+}
+
+impl Exit {
+    async fn connect(&self, host: &str, port: u16) -> std::io::Result<TcpStream> {
+        match self {
+            Exit::Tor(proxy) => Socks5Stream::connect(*proxy, (host, port))
+                .await
+                .map(|s| s.into_inner())
+                .map_err(std::io::Error::other),
+        }
+    }
+}
+
 struct Cfg {
-    tor: SocketAddr,
+    exit: Exit,
     decoy: SocketAddr,
 }
 
@@ -256,7 +273,7 @@ async fn reply<S: AsyncWrite + Unpin>(tls: &mut S, code: u8) {
     let _ = tls.shutdown().await;
 }
 
-async fn tunnel<S>(mut tls: S, req: Request, tor: SocketAddr)
+async fn tunnel<S>(mut tls: S, req: Request, exit: Exit)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -266,15 +283,10 @@ where
         reply(&mut tls, STATUS_DENIED).await;
         return;
     }
-    let up = match timeout(
-        CONNECT,
-        Socks5Stream::connect(tor, (req.host.as_str(), req.port)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s.into_inner(),
+    let up = match timeout(CONNECT, exit.connect(&req.host, req.port)).await {
+        Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            debug!(client = %id, "tor connect failed: {e}");
+            debug!(client = %id, "exit connect failed: {e}");
             reply(&mut tls, STATUS_FAILED).await;
             return;
         }
@@ -306,7 +318,7 @@ async fn handle(
     let mut raw = Vec::new();
     let res = timeout(STEP, decode_v2(&mut tls, &mut raw, &store, &replay)).await;
     match res {
-        Ok(Ok(req)) => tunnel(tls, req, cfg.tor).await,
+        Ok(Ok(req)) => tunnel(tls, req, cfg.exit).await,
         other => {
             if let Ok(Err(e)) = &other {
                 debug!("rejected: {e}");
@@ -329,7 +341,10 @@ async fn run(dir: &Path, listen: SocketAddr, tor: SocketAddr, decoy: SocketAddr)
 
     let store = Arc::new(KeyStore::open(db_path(dir))?);
     let replay = Arc::new(Replay::new());
-    let cfg = Arc::new(Cfg { tor, decoy });
+    let cfg = Arc::new(Cfg {
+        exit: Exit::Tor(tor),
+        decoy,
+    });
     let limit = Arc::new(Semaphore::new(MAX_CONNS));
 
     let listener = TcpListener::bind(listen).await?;
