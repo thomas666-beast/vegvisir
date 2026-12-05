@@ -74,12 +74,15 @@ enum Cmd {
         tor: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:8080")]
         decoy: SocketAddr,
-        /// Where traffic leaves: tor (anonymising), direct (no anonymity), or i2p (.i2p names only)
+        /// Where traffic leaves: tor (anonymising), direct (no anonymity), i2p (.i2p names only), or relay (forward everything to the Vegvisir server given by --relay)
         #[arg(long, value_enum, default_value_t = ExitKind::Tor)]
         exit: ExitKind,
         /// SOCKS5 address of the I2P router (used with --exit i2p)
         #[arg(long, default_value = "127.0.0.1:4447")]
         i2p: SocketAddr,
+        /// Next Vegvisir server (used with --exit relay): every tunnel is forwarded there
+        #[arg(long = "relay")]
+        relay_to: Option<SocketAddr>,
     },
 }
 
@@ -246,6 +249,7 @@ enum ExitKind {
     Tor,
     Direct,
     I2p,
+    Relay,
 }
 
 fn denied_ip(ip: IpAddr) -> bool {
@@ -295,6 +299,7 @@ enum Exit {
     Tor(SocketAddr),
     Direct,
     I2p(SocketAddr),
+    Relay(SocketAddr),
 }
 
 impl Exit {
@@ -305,6 +310,9 @@ impl Exit {
                 .map(|s| s.into_inner())
                 .map_err(std::io::Error::other),
             Exit::Direct => direct_connect(host, port, denied_ip).await,
+            Exit::Relay(next) => TcpStream::connect(*next).await.inspect(|s| {
+                let _ = s.set_nodelay(true);
+            }),
             Exit::I2p(proxy) => {
                 if !is_i2p_name(host) {
                     return Err(std::io::Error::new(
@@ -349,7 +357,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let id = to_hex(&req.client_id);
-    if is_denied(&req.host, req.port) {
+    if !matches!(exit, Exit::Relay(_)) && is_denied(&req.host, req.port) {
         info!(client = %id, "destination denied");
         reply(&mut tls, STATUS_DENIED).await;
         return;
@@ -411,6 +419,7 @@ async fn run(
     decoy: SocketAddr,
     exit_kind: ExitKind,
     i2p: SocketAddr,
+    relay_to: Option<SocketAddr>,
 ) -> Result<()> {
     let certs = rustls_pemfile::certs(&mut BufReader::new(fs::File::open(cert_path(dir))?))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -427,6 +436,11 @@ async fn run(
     let exit = match exit_kind {
         ExitKind::Tor => Exit::Tor(tor),
         ExitKind::I2p => Exit::I2p(i2p),
+        ExitKind::Relay => {
+            let next = relay_to.context("--exit relay needs --relay HOST:PORT")?;
+            info!("relay exit: every tunnel is forwarded to {next}");
+            Exit::Relay(next)
+        }
         ExitKind::Direct => {
             warn!("direct exit: traffic leaves from this server's own IP, no anonymity");
             Exit::Direct
@@ -483,7 +497,8 @@ async fn main() -> Result<()> {
             decoy,
             exit,
             i2p,
-        } => run(&cli.dir, listen, tor, decoy, exit, i2p).await,
+            relay_to,
+        } => run(&cli.dir, listen, tor, decoy, exit, i2p, relay_to).await,
     }
 }
 
@@ -529,6 +544,19 @@ mod direct_tests {
     use super::{Exit, direct_connect};
     use std::io::ErrorKind;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn relay_exit_ignores_requested_destination() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let accept = tokio::spawn(async move { l.accept().await.unwrap().0 });
+        let s = Exit::Relay(addr)
+            .connect("anything.invalid", 1)
+            .await
+            .unwrap();
+        assert_eq!(s.peer_addr().unwrap(), addr);
+        accept.await.unwrap();
+    }
 
     #[tokio::test]
     async fn direct_refuses_names_that_resolve_to_private_addresses() {
