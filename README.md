@@ -1,5 +1,14 @@
 # Vegvisir
 
+> **Research project, not a product.** Vegvisir is a personal research and learning study.
+>
+> - **Unaudited.** No independent person has reviewed the protocol or the code. It may have flaws that nobody has found.
+> - **Tested only by its author.** It has been tried on the author's own computers and in automated tests, not by other people or in real-world use.
+> - **No plans to turn it into a product.** There is no roadmap, no support and no promise of updates.
+> - **Do not rely on it** for your safety, your anonymity or protection from anyone who is actively watching you. For that, use well-reviewed tools such as Tor Browser or a reputable VPN.
+>
+> Use it to learn, experiment and read the code. If you use it for anything else, that is entirely your own risk, and there is no warranty.
+
 **Vegvisir** (Old Norse for "wayfinder") is a small private tunnel written in Rust. It sends your internet traffic through an encrypted connection to a server you control, and that server passes it on through the **Tor** network. A website you visit sees a Tor exit address. Your internet provider only sees an ordinary encrypted connection to your server.
 
 > **Status:** a research project. The protocol is custom and has **not** been independently audited. Do not rely on it where your safety depends on it. Check the laws that apply to you before using any tunnel or Tor.
