@@ -4,6 +4,7 @@ const CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----
 
 fn sample() -> Profile {
     Profile {
+        bridge: None,
         server: "203.0.113.10:443".into(),
         sni: "203.0.113.10".into(),
         id: [1, 2, 3, 4, 5, 6, 7, 8],

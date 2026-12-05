@@ -161,6 +161,7 @@ fn add_client(dir: &Path, name: &str, out: Option<PathBuf>) -> Result<()> {
     }
     let key = keys::add_client(&db_path(dir), name)?;
     let profile = Profile {
+        bridge: None,
         server: format!("{host}:{port}"),
         sni: host,
         id: key.id,

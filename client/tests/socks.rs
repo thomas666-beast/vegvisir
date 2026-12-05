@@ -100,6 +100,7 @@ impl Harness {
         let (server, seen) = mock_server(store, &ck).await;
 
         let profile = Profile {
+            bridge: None,
             server: format!("127.0.0.1:{}", server.port()),
             sni: "localhost".into(),
             id: key.id,
