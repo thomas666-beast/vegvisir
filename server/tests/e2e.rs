@@ -157,6 +157,8 @@ impl Harness {
             .args(["--exit", exit])
             .arg("--tor")
             .arg(tor.to_string())
+            .arg("--i2p")
+            .arg(tor.to_string())
             .arg("--decoy")
             .arg(decoy.to_string())
             .stdout(Stdio::null())
@@ -392,6 +394,34 @@ async fn direct_exit_failure_never_touches_tor() {
         let mut st = [0u8; 1];
         c.read_exact(&mut st).await.unwrap();
         assert_eq!(st[0], STATUS_FAILED);
+        assert!(h.tor_log().is_empty());
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn i2p_exit_forwards_only_i2p_names() {
+    timeout(Duration::from_secs(30), async {
+        let h = Harness::start_with("i2p").await;
+        open_and_echo(&h, &h.alice, "example.i2p").await;
+        assert_eq!(h.tor_log(), vec![("example.i2p".to_string(), 4242)]);
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn i2p_exit_refuses_clearnet_names() {
+    timeout(Duration::from_secs(30), async {
+        let h = Harness::start_with("i2p").await;
+        let mut c = h.connect().await;
+        c.write_all(&req(&h.alice, "example.com", 80))
+            .await
+            .unwrap();
+        let mut st = [0u8; 1];
+        c.read_exact(&mut st).await.unwrap();
+        assert_eq!(st[0], 2);
         assert!(h.tor_log().is_empty());
     })
     .await

@@ -246,10 +246,15 @@ Now follow [Using the client](#using-the-client).
 |---|---|---|
 | `tor` (default) | The server hands each destination to Tor. Names are never resolved on the server. | Sites see a Tor exit. The server operator sees destinations. |
 | `direct` | The server resolves the name itself and connects straight to the site. | **No anonymity.** Sites see the server's own IP, and the VPS provider sees the traffic pattern. |
+| `i2p` | Only `.i2p` names are accepted and handed to your own I2P router's SOCKS proxy (`--i2p`, default `127.0.0.1:4447`). Everything else is refused. | Depends on I2P. Not a way to reach normal websites. |
 
 **One mode per server instance.** An instance never mixes modes. To offer both, run two instances, each with its own data folder, port, and profiles. A profile only works with the instance that issued it.
 
 The direct mode refuses private, loopback, and link-local addresses. It checks the addresses a name resolves to, drops the private ones, and connects only to what is left, so a name cannot be pointed at an internal service. Everything your clients do appears to come from your server, so abuse complaints reach you. Do not run a direct instance for people you do not trust.
+
+### I2P mode (not recommended for general use)
+
+`--exit i2p` only reaches `.i2p` sites and services. It needs an I2P router running on the same machine, for example `i2pd`, with its SOCKS proxy enabled. We do not recommend it for general browsing: people who want I2P are better served by installing an I2P router and browser themselves. Use `deploy/i2p.env.example` with the service user `vegvisir-i2p` and a third port. The nftables guard treats that user like the Tor one, so it can only talk locally.
 
 ### Running one instance per mode on a VPS
 
@@ -390,7 +395,7 @@ sudo vegvisir-client down
 | `add-client NAME [--out FILE]` | Creates a client key and its profile file. |
 | `list` | Lists clients and whether each is active or revoked. |
 | `revoke NAME` | Cancels a client for all new connections. |
-| `run [--listen ADDR] [--exit MODE] [--tor ADDR] [--decoy ADDR]` | Runs the server. `MODE` is `tor` (default) or `direct`. Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`. |
+| `run [--listen ADDR] [--exit MODE] [--tor ADDR] [--i2p ADDR] [--decoy ADDR]` | Runs the server. `MODE` is `tor` (default), `direct`, or `i2p`. Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`. |
 
 **Client:** `vegvisir-client [--profile FILE] COMMAND`
 

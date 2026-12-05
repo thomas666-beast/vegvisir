@@ -74,9 +74,12 @@ enum Cmd {
         tor: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:8080")]
         decoy: SocketAddr,
-        /// Where traffic leaves: tor (anonymising) or direct (no anonymity)
+        /// Where traffic leaves: tor (anonymising), direct (no anonymity), or i2p (.i2p names only)
         #[arg(long, value_enum, default_value_t = ExitKind::Tor)]
         exit: ExitKind,
+        /// SOCKS5 address of the I2P router (used with --exit i2p)
+        #[arg(long, default_value = "127.0.0.1:4447")]
+        i2p: SocketAddr,
     },
 }
 
@@ -241,6 +244,7 @@ fn is_denied(host: &str, port: u16) -> bool {
 enum ExitKind {
     Tor,
     Direct,
+    I2p,
 }
 
 fn denied_ip(ip: IpAddr) -> bool {
@@ -280,10 +284,16 @@ async fn direct_connect(
     Err(last)
 }
 
+fn is_i2p_name(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.len() > 4 && h.ends_with(".i2p")
+}
+
 #[derive(Clone, Copy)]
 enum Exit {
     Tor(SocketAddr),
     Direct,
+    I2p(SocketAddr),
 }
 
 impl Exit {
@@ -294,6 +304,18 @@ impl Exit {
                 .map(|s| s.into_inner())
                 .map_err(std::io::Error::other),
             Exit::Direct => direct_connect(host, port, denied_ip).await,
+            Exit::I2p(proxy) => {
+                if !is_i2p_name(host) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "only .i2p names are allowed",
+                    ));
+                }
+                Socks5Stream::connect(*proxy, (host, port))
+                    .await
+                    .map(|s| s.into_inner())
+                    .map_err(std::io::Error::other)
+            }
         }
     }
 }
@@ -387,6 +409,7 @@ async fn run(
     tor: SocketAddr,
     decoy: SocketAddr,
     exit_kind: ExitKind,
+    i2p: SocketAddr,
 ) -> Result<()> {
     let certs = rustls_pemfile::certs(&mut BufReader::new(fs::File::open(cert_path(dir))?))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -402,6 +425,7 @@ async fn run(
     let replay = Arc::new(Replay::new());
     let exit = match exit_kind {
         ExitKind::Tor => Exit::Tor(tor),
+        ExitKind::I2p => Exit::I2p(i2p),
         ExitKind::Direct => {
             warn!("direct exit: traffic leaves from this server's own IP, no anonymity");
             Exit::Direct
@@ -457,7 +481,8 @@ async fn main() -> Result<()> {
             tor,
             decoy,
             exit,
-        } => run(&cli.dir, listen, tor, decoy, exit).await,
+            i2p,
+        } => run(&cli.dir, listen, tor, decoy, exit, i2p).await,
     }
 }
 
@@ -534,5 +559,33 @@ mod direct_tests {
             .await
             .unwrap_err();
         assert_ne!(e.kind(), ErrorKind::PermissionDenied);
+    }
+}
+
+#[cfg(test)]
+mod i2p_tests {
+    use super::{Exit, is_i2p_name};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_i2p_names_pass_the_name_rule() {
+        assert!(is_i2p_name("example.i2p"));
+        assert!(is_i2p_name("Example.I2P."));
+        assert!(is_i2p_name("abcdefg.b32.i2p"));
+        assert!(!is_i2p_name(".i2p"));
+        assert!(!is_i2p_name("example.com"));
+        assert!(!is_i2p_name("example.onion"));
+        assert!(!is_i2p_name("i2p.example.com"));
+        assert!(!is_i2p_name("notani2p"));
+    }
+
+    #[tokio::test]
+    async fn i2p_exit_refuses_clearnet_names_before_connecting() {
+        let dead = "127.0.0.1:1".parse().unwrap();
+        let e = Exit::I2p(dead)
+            .connect("example.com", 80)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
     }
 }
