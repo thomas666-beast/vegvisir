@@ -276,6 +276,14 @@ impl Ctx {
     }
 }
 
+/// Human-readable path a connection takes: `server`, or `bridge -> exit`.
+fn route(p: &Profile) -> String {
+    match &p.bridge {
+        Some(b) => format!("bridge {} -> exit {}", b.server, p.server),
+        None => p.server.clone(),
+    }
+}
+
 fn known_status(st: u8) -> bool {
     matches!(
         st,
@@ -395,8 +403,8 @@ async fn connect(ctx: Arc<Ctx>, listen: SocketAddr) -> Result<()> {
     }
     let listener = TcpListener::bind(listen).await?;
     info!(
-        "SOCKS5 proxy on {listen}, server {}, key id {}",
-        ctx.profile.server,
+        "SOCKS5 proxy on {listen}, route {}, key id {}",
+        route(&ctx.profile),
         to_hex(&ctx.profile.id)
     );
     let limit = Arc::new(Semaphore::new(MAX_CONNS));
@@ -429,7 +437,7 @@ async fn connect(ctx: Arc<Ctx>, listen: SocketAddr) -> Result<()> {
 }
 
 async fn test(ctx: &Ctx) -> Result<()> {
-    println!("connecting to {} ...", ctx.profile.server);
+    println!("connecting to {} ...", route(&ctx.profile));
     let (mut tls, st) = timeout(CONNECT, ctx.open("example.com", 80))
         .await
         .context("timed out (Tor can be slow; try again)")??;
@@ -513,13 +521,19 @@ async fn main() -> Result<()> {
         Cmd::AttachBridge { file } => attach_bridge(&file, &path),
         Cmd::Info => {
             let p = load_profile(&path)?;
-            let text = format!(
+            let mut text = format!(
                 "profile : {}\nserver  : {}\nsni     : {}\nkey id  : {}\n",
                 path.display(),
                 p.server,
                 p.sni,
                 to_hex(&p.id)
             );
+            if let Some(b) = &p.bridge {
+                text.push_str(&format!(
+                    "bridge  : {} (first hop; the server above is reached through it)\n",
+                    b.server
+                ));
+            }
             let _ = std::io::stdout().write_all(text.as_bytes());
             Ok(())
         }
