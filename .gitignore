@@ -1,1 +1,6 @@
 target/
+certs/
+secret.key
+vegvisir-data/
+*.vegvisir
+clients.db
