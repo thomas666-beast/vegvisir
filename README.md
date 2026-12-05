@@ -234,7 +234,66 @@ Now follow [Using the client](#using-the-client).
 
 ### 8. Optional: stop the server making direct connections
 
-`deploy/nftables-guard.conf` blocks the service user from connecting anywhere except locally. The server is already coded to go only through Tor, so this is a second layer of safety. Load it with `sudo nft -f deploy/nftables-guard.conf`, and add it to `/etc/nftables.conf` to make it permanent.
+`deploy/nftables-guard.conf` blocks the service user from connecting anywhere except locally. The server is already coded to go only through Tor, so this is a second layer of safety. It applies to the service users `vegvisir` and `vegvisir-tor`. Never run a `--exit direct` server as a guarded user; see [Exit modes](#exit-modes-tor-or-direct). Load it with `sudo nft -f deploy/nftables-guard.conf`, and add it to `/etc/nftables.conf` to make it permanent.
+
+***
+
+## Exit modes: Tor or direct
+
+`vegvisir-server run --exit MODE` decides where tunnel traffic leaves the server.
+
+| Mode | What happens | Privacy |
+|---|---|---|
+| `tor` (default) | The server hands each destination to Tor. Names are never resolved on the server. | Sites see a Tor exit. The server operator sees destinations. |
+| `direct` | The server resolves the name itself and connects straight to the site. | **No anonymity.** Sites see the server's own IP, and the VPS provider sees the traffic pattern. |
+
+**One mode per server instance.** An instance never mixes modes. To offer both, run two instances, each with its own data folder, port, and profiles. A profile only works with the instance that issued it.
+
+The direct mode refuses private, loopback, and link-local addresses. It checks the addresses a name resolves to, drops the private ones, and connects only to what is left, so a name cannot be pointed at an internal service. Everything your clients do appears to come from your server, so abuse complaints reach you. Do not run a direct instance for people you do not trust.
+
+### Running one instance per mode on a VPS
+
+This replaces steps 4 to 6 above if you want both modes. Use either this setup or the single `vegvisir.service`, not both, because they share port 443.
+
+**1. Create the users and folders**
+
+```bash
+sudo useradd --system --home /var/lib/vegvisir/tor --shell /usr/sbin/nologin vegvisir-tor
+sudo useradd --system --home /var/lib/vegvisir/direct --shell /usr/sbin/nologin vegvisir-direct
+sudo install -d -m 755 /var/lib/vegvisir /etc/vegvisir
+sudo install -d -o vegvisir-tor -g vegvisir-tor -m 700 /var/lib/vegvisir/tor
+sudo install -d -o vegvisir-direct -g vegvisir-direct -m 700 /var/lib/vegvisir/direct
+```
+
+**2. Create each certificate and its first client.** The port in `--port` must match `LISTEN` in step 3.
+
+```bash
+sudo -u vegvisir-tor vegvisir-server --dir /var/lib/vegvisir/tor init --host YOUR_VPS_IP --port 443
+sudo -u vegvisir-tor vegvisir-server --dir /var/lib/vegvisir/tor add-client laptop --out /var/lib/vegvisir/tor/laptop.vegvisir
+sudo -u vegvisir-direct vegvisir-server --dir /var/lib/vegvisir/direct init --host YOUR_VPS_IP --port 8443
+sudo -u vegvisir-direct vegvisir-server --dir /var/lib/vegvisir/direct add-client laptop --out /var/lib/vegvisir/direct/laptop.vegvisir
+```
+
+**3. Install the settings files, the service template, and the guard**
+
+```bash
+sudo install -m 644 deploy/tor.env.example /etc/vegvisir/tor.env
+sudo install -m 644 deploy/direct.env.example /etc/vegvisir/direct.env
+sudo install -m 644 deploy/vegvisir@.service /etc/systemd/system/vegvisir@.service
+sudo nft -f deploy/nftables-guard.conf
+sudo systemctl daemon-reload
+```
+
+**4. Open the second port, then start both instances**
+
+```bash
+sudo ufw allow 8443/tcp
+sudo systemctl enable --now vegvisir@tor vegvisir@direct
+sudo systemctl status vegvisir@tor vegvisir@direct
+sudo journalctl -u vegvisir@direct -f
+```
+
+Hand out each profile as in step 7, using its own folder. The direct instance logs a warning at startup that traffic leaves from the server's own IP.
 
 ***
 
@@ -331,7 +390,7 @@ sudo vegvisir-client down
 | `add-client NAME [--out FILE]` | Creates a client key and its profile file. |
 | `list` | Lists clients and whether each is active or revoked. |
 | `revoke NAME` | Cancels a client for all new connections. |
-| `run [--listen ADDR] [--tor ADDR] [--decoy ADDR]` | Runs the server. Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`. |
+| `run [--listen ADDR] [--exit MODE] [--tor ADDR] [--decoy ADDR]` | Runs the server. `MODE` is `tor` (default) or `direct`. Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`. |
 
 **Client:** `vegvisir-client [--profile FILE] COMMAND`
 
