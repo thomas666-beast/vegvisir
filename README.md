@@ -13,13 +13,14 @@
 3. [What you need](#what-you-need)
 4. [Quick start on one computer](#quick-start-on-one-computer)
 5. [Setting up a real server (VPS)](#setting-up-a-real-server-vps)
-6. [Managing clients: many keys, revoking](#managing-clients-many-keys-revoking)
-7. [Using the client](#using-the-client)
-8. [Command reference](#command-reference)
-9. [Privacy and security: what is and is not protected](#privacy-and-security-what-is-and-is-not-protected)
-10. [Troubleshooting](#troubleshooting)
-11. [FAQ](#faq)
-12. [Development](#development)
+6. [Bridge: an extra server in front](#bridge-an-extra-server-in-front)
+7. [Managing clients: many keys, revoking](#managing-clients-many-keys-revoking)
+8. [Using the client](#using-the-client)
+9. [Command reference](#command-reference)
+10. [Privacy and security: what is and is not protected](#privacy-and-security-what-is-and-is-not-protected)
+11. [Troubleshooting](#troubleshooting)
+12. [FAQ](#faq)
+13. [Development](#development)
 
 ***
 
@@ -246,15 +247,55 @@ Now follow [Using the client](#using-the-client).
 |---|---|---|
 | `tor` (default) | The server hands each destination to Tor. Names are never resolved on the server. | Sites see a Tor exit. The server operator sees destinations. |
 | `direct` | The server resolves the name itself and connects straight to the site. | **No anonymity.** Sites see the server's own IP, and the VPS provider sees the traffic pattern. |
-| `i2p` | Only `.i2p` names are accepted and handed to your own I2P router's SOCKS proxy (`--i2p`, default `127.0.0.1:4447`). Everything else is refused. | Depends on I2P. Not a way to reach normal websites. |
+| `i2p` | **Only `.i2p` sites.** Names ending in `.i2p` are handed to your own I2P router's SOCKS proxy (`--i2p`, default `127.0.0.1:4447`). Every other name, and every IP address, is refused. | Depends on I2P. **Not a way to reach normal websites.** See [I2P mode](#i2p-mode-only-i2p-sites). |
+| `relay` | Not an exit. The server forwards every tunnel, unread, to one fixed Vegvisir server given by `--relay IP:PORT`. This is a [bridge](#bridge-an-extra-server-in-front). | The bridge never learns your destinations. Privacy then depends on the exit it forwards to. |
 
 **One mode per server instance.** An instance never mixes modes. To offer both, run two instances, each with its own data folder, port, and profiles. A profile only works with the instance that issued it.
 
 The direct mode refuses private, loopback, and link-local addresses. It checks the addresses a name resolves to, drops the private ones, and connects only to what is left, so a name cannot be pointed at an internal service. Everything your clients do appears to come from your server, so abuse complaints reach you. Do not run a direct instance for people you do not trust.
 
-### I2P mode (not recommended for general use)
+### I2P mode: only `.i2p` sites
 
-`--exit i2p` only reaches `.i2p` sites and services. It needs an I2P router running on the same machine, for example `i2pd`, with its SOCKS proxy enabled. We do not recommend it for general browsing: people who want I2P are better served by installing an I2P router and browser themselves. Use `deploy/i2p.env.example` with the service user `vegvisir-i2p` and a third port. The nftables guard treats that user like the Tor one, so it can only talk locally.
+**`--exit i2p` can only reach websites and services whose name ends in `.i2p`. It cannot open `google.com` or any normal website. This is by design.**
+
+I2P is a separate network. Unlike Tor, it has no exit relays that carry your traffic out to the normal internet, so there is nowhere for `google.com` to go. The only way out is a volunteer "outproxy" that can see where you go. Vegvisir does not use outproxies.
+
+| You want to reach | Use |
+|---|---|
+| `something.i2p` | a server with `--exit i2p` |
+| Any normal website, anonymously | a server with `--exit tor` |
+| Any normal website, without Tor | a server with `--exit direct` |
+
+What happens if you ask an I2P server for something else:
+
+- Normal names (`example.com`) and IP addresses (including private ones such as `127.0.0.1`) are refused by the server.
+- Your SOCKS client then reports `connection not allowed by ruleset`. With curl that is `cannot complete SOCKS5 connection ... (2)`. This is the intended answer, not a bug.
+
+**Requirements.** An I2P router running on the same machine as the server, for example `i2pd`, with its SOCKS proxy on `127.0.0.1:4447` (change it with `--i2p HOST:PORT`). A new router needs several minutes before `.i2p` names resolve. Test the router first, without Vegvisir:
+
+```bash
+curl -sS -m 20 --socks5-hostname 127.0.0.1:4447 -o /dev/null -w 'http %{http_code}\n' http://acetone.i2p
+```
+
+When this prints `http 200`, the router is ready. If it prints a SOCKS error, wait a few minutes and try again.
+
+**Run it.** Use a separate instance, with its own data folder and port, as for every other mode:
+
+```bash
+vegvisir-server --dir /var/lib/vegvisir/i2p init --host YOUR_VPS_IP --port 8444
+vegvisir-server --dir /var/lib/vegvisir/i2p add-client me --out me.vegvisir
+vegvisir-server --dir /var/lib/vegvisir/i2p run --listen 0.0.0.0:8444 --exit i2p
+```
+
+Then, on the client, visit an I2P site through the SOCKS proxy:
+
+```bash
+curl --socks5-hostname 127.0.0.1:1080 http://acetone.i2p
+```
+
+On a VPS, use `deploy/i2p.env.example` with the service user `vegvisir-i2p` and a third port. The nftables guard treats that user like the Tor one, so it can only talk locally.
+
+If you mainly want I2P for yourself, installing an I2P router and browser directly is simpler. This mode is for people who want to reach `.i2p` sites through your server.
 
 ### Running one instance per mode on a VPS
 
@@ -299,6 +340,94 @@ sudo journalctl -u vegvisir@direct -f
 ```
 
 Hand out each profile as in step 7, using its own folder. The direct instance logs a warning at startup that traffic leaves from the server's own IP.
+
+***
+
+## Bridge: an extra server in front
+
+A **bridge** is an optional second Vegvisir server between you and your exit server. It is an ordinary Vegvisir server started with `--exit relay`. Instead of going to Tor itself, it passes every tunnel to one fixed server, the **exit**. The exit then goes to Tor, I2P, or the open internet.
+
+```
+ you ══► bridge (server A) ══► exit (server B) ──► Tor / I2P / website
+```
+
+This is **not** a Tor bridge. It is a Vegvisir server forwarding to another Vegvisir server.
+
+### What a bridge does and does not do
+
+| Who | What they see |
+|---|---|
+| The bridge | Your IP address, and the address of the exit it forwards to. **Not** the websites you visit, and not the content. |
+| The exit | The destinations you ask for. It sees the **bridge's** IP address, not yours. |
+| Your internet provider | A connection to the bridge's IP address. Never the exit's. |
+
+Think of it as **address separation**: the server that knows who you are (the bridge) does not know where you go, and the server that knows where you go (the exit) does not know who you are. It is **not** stronger encryption. If one person runs both servers, or the two operators share their logs, nothing is gained. A bridge also adds a second handshake, so connections start a little slower.
+
+How it works inside: your client opens an encrypted connection to the bridge and logs in with a key issued by the bridge. The bridge passes the connection on to the exit without reading it. Your client then opens a second encrypted connection to the exit, inside the first, and logs in with a key issued by the exit. The bridge sees only a stream of encrypted bytes. It is shown a placeholder destination (`relay.invalid`) and ignores it.
+
+### Set it up
+
+You need two servers set up as in [Setting up a real server](#setting-up-a-real-server-vps): the **exit** (any mode) and the **bridge**. The bridge also needs a decoy website, because strangers who visit it must see an ordinary site. The bridge address and the exit address must both be IPv4 numbers for now.
+
+**1. On the exit.** Nothing changes. Create a client as usual and keep the profile:
+
+```bash
+vegvisir-server --dir /var/lib/vegvisir init --host EXIT_IP --port 443
+vegvisir-server --dir /var/lib/vegvisir add-client laptop --out exit.vegvisir
+```
+
+Recommended: let the exit's firewall accept the Vegvisir port only from the bridge's IP address, so users never connect to it directly.
+
+**2. On the bridge.** Create its own certificate and a client key, then run it in relay mode with the exit's address:
+
+```bash
+vegvisir-server --dir /var/lib/vegvisir-bridge init --host BRIDGE_IP --port 443
+vegvisir-server --dir /var/lib/vegvisir-bridge add-client laptop --out bridge.vegvisir
+vegvisir-server --dir /var/lib/vegvisir-bridge run --listen 0.0.0.0:443 --exit relay --relay EXIT_IP:443
+```
+
+The bridge has its own client list and its own revocation. Revoking someone on the bridge stops them from reaching the exit through it. A service file for the bridge is not included in `deploy/` yet.
+
+**3. On your computer.** Install the exit profile as usual, then attach the bridge profile to it:
+
+```bash
+vegvisir-client import exit.vegvisir
+vegvisir-client attach-bridge bridge.vegvisir
+vegvisir-client info
+vegvisir-client test
+```
+
+`attach-bridge` merges the two files into one profile that knows both servers. `info` now shows a `bridge` line, and `test` prints the route as `bridge ... -> exit ...`. After that, `connect` and `up` work exactly as before. Old clients that do not know about bridges refuse the merged profile instead of silently skipping the bridge.
+
+To remove the bridge, import the original exit profile again with `import --force`.
+
+### Try it on one computer first
+
+You can test the whole chain with three terminals, using different ports and data folders:
+
+```bash
+# terminal 1: the exit
+vegvisir-server --dir /tmp/vg-exit init --host 127.0.0.1 --port 8444
+vegvisir-server --dir /tmp/vg-exit add-client me --out /tmp/exit.vegvisir
+vegvisir-server --dir /tmp/vg-exit run --listen 127.0.0.1:8444 --exit tor
+
+# terminal 2: the bridge
+vegvisir-server --dir /tmp/vg-bridge init --host 127.0.0.1 --port 8445
+vegvisir-server --dir /tmp/vg-bridge add-client me --out /tmp/bridge.vegvisir
+vegvisir-server --dir /tmp/vg-bridge run --listen 127.0.0.1:8445 --exit relay --relay 127.0.0.1:8444
+
+# terminal 3: the client
+vegvisir-client --profile /tmp/exit.vegvisir attach-bridge /tmp/bridge.vegvisir
+vegvisir-client --profile /tmp/exit.vegvisir connect --listen 127.0.0.1:1083
+```
+
+Then `curl --socks5-hostname 127.0.0.1:1083 https://check.torproject.org/api/ip` should answer with `"IsTor":true`.
+
+### Limits
+
+- Tested on one computer and in the automated tests only. It has not been tested across real machines.
+- `up` with a bridge is **untested**. In that mode the kill switch allows only the bridge's address. Try it first on a spare machine or VM, with a second terminal ready for `sudo vegvisir-client down`.
+- One bridge, one fixed exit. There are no chains of bridges.
 
 ***
 
@@ -360,28 +489,79 @@ This listens on `127.0.0.1:1080`. In a browser, set a manual SOCKS v5 proxy to `
 curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/api/ip
 ```
 
-### Mode 2: everything on the computer
+### Mode 2: everything on the computer (`up`)
+
+`up` sends **all** IPv4 traffic from your computer through the tunnel, so no program needs any setup. It creates a virtual network card called `vv0`, points your routes and DNS at it, and turns on a kill switch. While it runs, nothing leaves your computer except through the tunnel.
+
+**Before you start**
+
+- Linux, `sudo`, and the commands `ip` and `nft` (packages `iproute2` and `nftables`).
+- A profile whose server address is an IPv4 number. Create the server with `init --host <IPv4 address>`. Names are not supported here yet. With a bridge, the bridge's address must be an IPv4 number.
+- Do **not** try `up` over an SSH session. The kill switch blocks it, and you would lock yourself out.
+- Do not run the exit server on the same computer. Its own outgoing traffic would hit the kill switch too.
+
+**Start it**
 
 ```bash
-sudo vegvisir-client up
+sudo vegvisir-client --profile ~/.config/vegvisir/profile.vegvisir up
 ```
 
-Leave it running. All your programs now use the tunnel without any setup. Press **Ctrl+C** to stop and restore normal networking. Check it from a second terminal:
+The `--profile` part matters: under `sudo`, the default profile location would point to the root user's folder, where you have no profile. Writing it as `~/.config/...` makes your own shell fill in your home folder before `sudo` runs.
+
+Leave this terminal open. Everything is on until you stop it.
+
+**Check that it works.** In a second terminal:
 
 ```bash
 curl https://check.torproject.org/api/ip
 ```
 
-Useful options:
+With a Tor exit, the answer contains `"IsTor":true`. With a direct exit it shows your server's address.
 
-- `--allow-lan` keeps your home network reachable. Without it, the kill switch also blocks local devices, and replies to incoming SSH sessions.
-- `--bypass IP` keeps one address outside the tunnel. You need it only when Tor runs on the same computer as the client, as in single-machine testing.
+**Stop it.** Press **Ctrl+C** in the first terminal. Routes, DNS and firewall rules are put back.
 
-If the program is killed hard (`kill -9`, power loss), the kill switch stays on so nothing leaks, and you are offline. Fix it with:
+**If networking stays dead.** If the program was killed hard (`kill -9`, power loss), the kill switch stays on so nothing leaks, and you are offline. Fix it with:
 
 ```bash
 sudo vegvisir-client down
 ```
+
+**Options**
+
+| Option | What it does |
+|---|---|
+| `--name NAME` | Name of the virtual card. Default `vv0`. Change it only if that name is taken. |
+| `--address IP` | The virtual card's own address. Default `198.18.0.1`. Change it only if this range clashes with your network. |
+| `--allow-lan` | Keeps your home network reachable (printers, other computers). Without it, the kill switch also blocks local devices and replies to incoming SSH sessions. |
+| `--bypass IP` | Keeps one address **outside** the tunnel, for example a Tor bridge that your own Tor needs. Repeat it for more addresses. |
+
+Example with everything: `sudo vegvisir-client --profile ~/.config/vegvisir/profile.vegvisir up --allow-lan --bypass 203.0.113.9`.
+
+With a bridge attached, the route exception and the kill switch use the **bridge's** address, because that is the only server your computer talks to. This combination has not been tested on separate machines yet.
+
+### Mode 3: the `vv0` device by hand (advanced)
+
+`tun` creates the same virtual card as `up` and carries the traffic that arrives on it through the tunnel, but it changes **nothing else**: no default route, no DNS change, no kill switch. Use it to try the device safely, one destination at a time. Nothing else on your computer is affected.
+
+You need two terminals. In the first, start the device (creating it needs `sudo`):
+
+```bash
+sudo vegvisir-client --profile ~/.config/vegvisir/profile.vegvisir tun
+```
+
+In the second, pick one destination, send only that address into the device, and fetch a page:
+
+```bash
+IP=$(getent ahostsv4 example.com | awk 'NR==1{print $1}')
+echo "$IP"
+sudo ip route add "$IP/32" dev vv0
+curl -sS -m 60 -H 'Host: example.com' "http://$IP/" | head -n 5
+sudo ip route del "$IP/32"
+```
+
+The first line looks up an address with your normal DNS, which is fine for this test but is not private. The route sends only that one address into `vv0`, so the page request goes through the tunnel and the exit. The client log in the first terminal should show a `flow ... as ...` line for it. Press Ctrl+C in the first terminal to remove the device. Routes that point at it disappear with it.
+
+If the client says it cannot bind DNS on port 53, run it with `sudo`, as above.
 
 ***
 
@@ -395,14 +575,15 @@ sudo vegvisir-client down
 | `add-client NAME [--out FILE]` | Creates a client key and its profile file. |
 | `list` | Lists clients and whether each is active or revoked. |
 | `revoke NAME` | Cancels a client for all new connections. |
-| `run [--listen ADDR] [--exit MODE] [--tor ADDR] [--i2p ADDR] [--decoy ADDR]` | Runs the server. `MODE` is `tor` (default), `direct`, or `i2p`. Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`. |
+| `run [--listen ADDR] [--exit MODE] [--tor ADDR] [--i2p ADDR] [--relay ADDR] [--decoy ADDR]` | Runs the server. `MODE` is `tor` (default), `direct`, `i2p` (`.i2p` names only), or `relay` (a [bridge](#bridge-an-extra-server-in-front); needs `--relay IP:PORT`, the exit to forward to). Defaults: `0.0.0.0:443`, `127.0.0.1:9050`, `127.0.0.1:8080`, I2P router `127.0.0.1:4447`. |
 
 **Client:** `vegvisir-client [--profile FILE] COMMAND`
 
 | Command | What it does |
 |---|---|
 | `import FILE [--force]` | Installs a profile to the default location. |
-| `info` | Shows the server a profile points to. |
+| `info` | Shows the server a profile points to, and the bridge if there is one. |
+| `attach-bridge FILE` | Adds a bridge to the installed profile. `FILE` is a plain profile issued by the bridge's admin. |
 | `test` | Checks the whole chain by fetching one page. |
 | `connect [--listen ADDR]` | Local SOCKS5 proxy (default `127.0.0.1:1080`). |
 | `tun [--name NAME] [--address IP]` | Creates a TUN device and carries its TCP traffic (testing). |
@@ -422,6 +603,7 @@ Vegvisir is honest about its limits. Please read this part.
 | Your internet provider or local network | An encrypted TLS connection to your server's IP address, and how much data moves. Not the websites or the content. |
 | Your server (you, or anyone who controls it) | Which **destination names and ports** each client asks for, and when. It cannot read the content of HTTPS pages. Treat the server as trusted, and keep it locked down. |
 | The Tor exit | The destination and, for plain HTTP, the content. For HTTPS it sees only the destination. |
+| A bridge, if you use one | Your IP address and the exit's address. Not your destinations. The exit then sees the bridge's address instead of yours. If the same person runs both, the separation is gone. |
 | The website | A Tor exit address, not yours. It may ask for extra checks or block Tor entirely. |
 
 Things that are built in:
@@ -436,6 +618,8 @@ Things that are built in:
 Things you should know:
 
 - **Not audited.** The protocol is custom. Do not use it where a failure could put you in danger.
+- **I2P mode reaches `.i2p` only.** It is not a way to browse the normal internet, and Vegvisir never uses I2P outproxies.
+- **A bridge is address separation, not stronger encryption.** It helps only if the bridge and the exit are run by different people.
 - **Tor is slow and TCP only.** Video calls, games, and QUIC (HTTP/3) do not work.
 - **Some sites block Tor.** Large social sites often show extra checks or refuse Tor exits. This is a limit of Tor, not a fault of Vegvisir.
 - **Traffic analysis.** Padding helps, but a determined observer may still tell that a tunnel exists. It is not a guarantee of invisibility.
@@ -458,6 +642,11 @@ Things you should know:
 | `cannot bind DNS ... port 53` (with `tun`) | Use `sudo`, or give the program the `cap_net_admin` and `cap_net_bind_service` capabilities. |
 | `up` says the profile server must be an IP | Create the server with `init --host <IPv4 address>`. Hostnames are not supported in `up` yet. |
 | Local network or SSH stops working during `up` | The kill switch blocks them by design. Use `--allow-lan`, and do not test `up` over an SSH session. |
+| `cannot complete SOCKS5 connection ... (2)` | The server refused the destination. On an `i2p` server only `.i2p` names are allowed. Private and local addresses are always refused. |
+| `cannot complete SOCKS5 connection ... (4)` from your I2P router | The router cannot reach the site yet. A new router needs several minutes. Check it with the `curl` test in the I2P section. |
+| `TLS handshake with the bridge failed` | The bridge profile is wrong or old. Ask the bridge's admin for a new one and run `attach-bridge` again. |
+| `bridge did not forward the connection` | The bridge key is revoked or wrong, or the bridge cannot reach the exit (check its `--relay` address and the exit's firewall). |
+| `up` says the first hop must be an IP | With a bridge, the bridge's address must be an IPv4 number. Recreate the bridge with `init --host <IPv4>`. |
 
 For more detail, run either program with `RUST_LOG=debug`.
 
@@ -474,6 +663,10 @@ For more detail, run either program with `RUST_LOG=debug`.
 **Can several people share one server?** Yes. Give each person their own profile with `add-client`.
 
 **What if I lose my phone?** Run `revoke phone`. Nothing else changes for anyone.
+
+**Can I visit google.com through I2P?** No. I2P has no exit relays for normal websites. Use a Tor or direct server for that. See [I2P mode](#i2p-mode-only-i2p-sites).
+
+**Do I need a bridge?** No. It is optional. It only helps if you can use two servers run by different people, so that no single operator knows both who you are and where you go.
 
 **Can I make a profile for a Windows or Mac client?** Not yet. The client currently targets Linux.
 
